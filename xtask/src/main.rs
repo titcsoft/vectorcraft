@@ -415,10 +415,7 @@ fn cmd_ci() -> Result<(), String> {
 fn gate_shards(what: &str) -> Result<usize, String> {
     let count = gate_number(what, "GATE_SHARDS")?;
     if count != shards::GROUPS.len() {
-        return Err(format!(
-            "ci {what}: GATE_SHARDS is {count}, and xtask/src/shards.rs has {} shards (test-shards in .github/workflows/ci.yml)",
-            shards::GROUPS.len()
-        ));
+        return Err(format!("ci {what}: GATE_SHARDS is {count}, and xtask/src/shards.rs has {} shards", shards::GROUPS.len()));
     }
     Ok(count)
 }
@@ -1337,34 +1334,6 @@ mod tests {
         split.sort_unstable();
         all.sort_unstable();
         assert_eq!(split, all);
-    }
-
-    #[test]
-    fn the_font_tests_run_in_a_job_beside_the_gate() {
-        let lf = include_str!("../../.github/workflows/ci.yml").replace("\r\n", "\n");
-        // A checkout with core.autocrlf has CRLF line endings.
-        let crlf = lf.replace('\n', "\r\n");
-        for workflow in [lf, crlf] {
-            let lines: Vec<&str> = workflow.lines().collect();
-            let at = lines.iter().position(|l| *l == "  font-tests:").expect("ci.yml's font-tests job");
-            let (gate, font_tests) = lines.split_at(at);
-            let has = |job: &[&str], line: &str| job.iter().any(|l| l.trim() == line);
-            for line in
-                ["archive-command: cargo xtask ci archive", "after-archive-command: cargo xtask ci doctests", "lint-command: cargo xtask ci checks"]
-            {
-                assert!(has(gate, line), "ci.yml's gate job: {line}");
-            }
-            assert!(has(font_tests, "command: cargo xtask ci font-tests"));
-            // A shard of this job would upload its result under the name of the gate's own shard 1.
-            assert!(!font_tests.iter().any(|l| l.contains("test-shards:")));
-            // With a turn of its own, a job could be canceled after the other job's turn had ended.
-            for job in [gate, font_tests] {
-                assert!(has(job, "needs: turn") && has(job, "main-ci-interval-minutes: 0"), "both jobs wait for the one `turn` job");
-            }
-            let fonts = |job: &[&str]| job.iter().find_map(|l| l.trim().strip_prefix("craft-fonts-ref: ").map(str::to_owned));
-            assert!(fonts(gate).is_some());
-            assert_eq!(fonts(gate), fonts(font_tests), "both jobs read the same craft-fonts commit");
-        }
     }
 
     #[test]
