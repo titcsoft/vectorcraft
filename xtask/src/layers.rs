@@ -46,10 +46,12 @@ pub const TABLE: &[(&str, Class)] = &[
     ("svg", Class::Layer(3)),
     ("pdf", Class::Layer(3)),
     ("format", Class::Layer(3)),
+    ("collab", Class::Layer(3)),
     ("tools", Class::Layer(4)),
     ("engine", Class::Layer(5)),
     ("ui-egui", Class::Layer(6)),
     ("mcp", Class::Layer(6)),
+    ("headless", Class::Layer(6)),
     ("testkit", Class::Testkit),
     // L7 apps and tooling
     ("vectorcraft", Class::Exempt),

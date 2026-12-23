@@ -37,6 +37,7 @@ mod guides;
 mod hide_grid;
 mod home;
 pub(crate) mod marks;
+pub mod peers;
 mod outline;
 mod overlays;
 pub(crate) mod panes;
@@ -559,6 +560,7 @@ fn show_body(
         find_shown_tool(app, ui.ctx(), space);
     }
     marks::show(app, ui, space, win, kind);
+    peers::show(app, &ui.painter().with_clip_rect(space.view.rect), &space.view, win.0);
     // Invert the artwork and page marks before painting the canvas controls.
     let text_inversion = PaintSlot::reserve(&ui.painter().with_clip_rect(space.view.rect));
     if !presenting {

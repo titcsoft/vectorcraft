@@ -75,6 +75,7 @@ impl Session {
         Self {
             docs: vec![],
             active: None,
+            rooms: Vec::new(),
             preview_count: 0,
             prefs: Prefs::default(),
             unit_overrides: crate::units::UnitOverrides::default(),

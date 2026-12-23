@@ -1,0 +1,17 @@
+[package]
+name = "vectorcraft-headless"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "VectorCraft with no window: a file into a co-editing room's snapshot, and a snapshot back into a file"
+
+[lints]
+workspace = true
+
+[dependencies]
+vectorcraft-collab = { workspace = true }
+vectorcraft-doc = { workspace = true }
+vectorcraft-engine = { workspace = true }
+vectorcraft-format = { workspace = true }
+vectorcraft-text = { workspace = true }
+serde_json = { workspace = true }

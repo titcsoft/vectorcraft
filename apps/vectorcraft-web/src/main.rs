@@ -25,6 +25,8 @@
 
 #[cfg(target_arch = "wasm32")]
 mod api;
+#[cfg(target_arch = "wasm32")]
+mod collab;
 #[cfg(any(target_arch = "wasm32", test))]
 mod file_drops;
 #[cfg(any(target_arch = "wasm32", test))]

@@ -267,6 +267,7 @@ impl VectorcraftApp {
             updates_rt: Default::default(),
             frame_rate: Default::default(),
             hover_doc: None,
+            peer_cursors: Vec::new(),
             clipboard_out: None,
             fallback_copy,
             clipboard_in: None,

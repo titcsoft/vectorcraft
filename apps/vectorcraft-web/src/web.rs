@@ -84,6 +84,8 @@ struct Host {
     restarts: u32,
     /// The page hosting the app, when it is hosted (`crate::host`).
     bridge: Option<crate::host::Bridge>,
+    /// The hosting page's co-editing room.
+    room: Option<Rc<crate::collab::Room>>,
 }
 
 pub fn start() {
@@ -114,6 +116,7 @@ pub fn start() {
             locks,
             restarts: 0,
             bridge,
+            room: None,
         };
         track_paste(&host.pasted, &host.reads);
         crate::keys::keep_app_keys(host.ctx.clone());
@@ -130,7 +133,7 @@ struct Moving {
 
 /// Run the app on `canvas`: the `moving` one when starting again after losing the graphics, else
 /// a new one.
-async fn run(host: Host, canvas: web_sys::HtmlCanvasElement, moving: Option<Moving>) {
+async fn run(mut host: Host, canvas: web_sys::HtmlCanvasElement, moving: Option<Moving>) {
     track_drag(&canvas, &host.drag);
     if let (Some(bridge), Some(_)) = (&host.bridge, &moving) {
         bridge.move_to(&canvas);
@@ -210,6 +213,11 @@ async fn run(host: Host, canvas: web_sys::HtmlCanvasElement, moving: Option<Movi
                     }
                 };
                 app.adopt_context(ctx);
+                if let Some(room) = &host.room {
+                    room.listen_on(&page, &cc.egui_ctx);
+                } else if host.bridge.is_some() {
+                    host.room = Some(Rc::new(crate::collab::Room::listen(&page, &cc.egui_ctx)));
+                }
                 Ok(Box::new(WebShell { app: Some(app), host, canvas: page, loss, dropped: FileDrops::default() }))
             }),
         )
@@ -478,6 +486,9 @@ impl eframe::App for WebShell {
         }
         let Some(app) = &mut self.app else { return };
         app.tick(ctx);
+        if let Some(room) = &self.host.room {
+            room.frame(app);
+        }
         embed::logic(ctx, || app.close_decision());
         // A hidden tab runs no UI pass, but its control requests and the host's files still
         // change the documents here.

@@ -360,6 +360,7 @@ impl Session {
         preview: Option<&cmd::print::PreviewArtwork>,
     ) -> Result<Value> {
         let spec = find_command(id).ok_or_else(|| cmd::params::unknown_command(id))?;
+        self.collab_refusal(id, spec.journal)?;
         // A clipboard import or a copy of Repeater geometry is a query that replaces what the end of a run sets too.
         let replaces_clipboard = crate::command_sets::query_replaces_clipboard(id);
         if self.depth == 0 && self.script_running() && (waits_for_tool_edit(id) || replaces_clipboard) {

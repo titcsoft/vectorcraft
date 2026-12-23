@@ -403,6 +403,11 @@ impl Document {
         self.next_id = self.next_id.max(id);
     }
 
+    /// Sets the counter, for co-editing: each person numbers new objects from a range of their own.
+    pub fn set_next_id(&mut self, id: u64) {
+        self.next_id = id;
+    }
+
     /// Ensure `next_id` is above every id in the tree (after deserializing foreign data), then give
     /// the objects outside the layer tree (opacity-mask art, symbols, graph designs and patterns)
     /// whose id is missing or already taken a new one, so each stored object has an id of its own.

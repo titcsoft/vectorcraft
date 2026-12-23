@@ -45,6 +45,15 @@ static ID: &str = include!(concat!(env!("OUT_DIR"), "/font_folder_id.rs"));
 /// Set once [`FOLDER`] has looked for the folder.
 static RESOLVED: AtomicBool = AtomicBool::new(false);
 
+/// Set by [`leave_alone`].
+static LEFT_ALONE: AtomicBool = AtomicBool::new(false);
+
+/// Keeps [`FOLDER`] from looking for the folder: a process that may not look at files uses the
+/// compiled-in faces. Does nothing once a face of the folder was wanted.
+pub(crate) fn leave_alone() {
+    LEFT_ALONE.store(true, Ordering::Release);
+}
+
 /// The folder the program reads.
 pub(crate) static FOLDER: LazyLock<Folder> = LazyLock::new(|| {
     let id = std::hint::black_box(ID);
@@ -52,7 +61,7 @@ pub(crate) static FOLDER: LazyLock<Folder> = LazyLock::new(|| {
     let id = id.rsplit_once(':').map_or(id, |(id, _)| id);
     let expected = id.get(list::ID_MARKER.len()..);
     let files = folder_files(FACES, cfg!(feature = "bundled-fonts"));
-    if files.is_empty() {
+    if files.is_empty() || LEFT_ALONE.load(Ordering::Acquire) {
         return Folder::new(None, files);
     }
     let override_dir = std::env::var_os(list::DIR_VAR).filter(|d| !d.is_empty()).map(PathBuf::from);

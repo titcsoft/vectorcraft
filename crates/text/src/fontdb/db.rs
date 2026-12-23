@@ -115,6 +115,19 @@ impl FontDb {
         GLOBAL.get_or_init(|| FontDb::new(system_catalog()))
     }
 
+    /// Makes [`FontDb::global`] hold the fonts compiled into the program and nothing else, for a
+    /// process that may not look at files. Does nothing once the global database is made, so call it
+    /// first.
+    pub fn use_compiled_in_only() {
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::font_folder::leave_alone();
+        GLOBAL.get_or_init(|| {
+            let db = FontDb::with_font_dirs(Vec::new());
+            db.set_system_fallback(false);
+            db
+        });
+    }
+
     /// [`FontDb::global`] when it has been made, without making it.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn global_if_made() -> Option<&'static FontDb> {

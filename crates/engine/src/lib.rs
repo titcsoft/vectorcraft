@@ -8,6 +8,7 @@
 #![doc(test(attr(forbid(unsafe_code))))]
 
 pub mod cmd;
+pub mod collab;
 pub mod concept_vector;
 pub mod file_access;
 mod font_audit;
@@ -110,6 +111,8 @@ pub(crate) struct BatchInputNotes {
 }
 
 pub struct Session {
+    /// The documents co-edited in a room ([`collab`]).
+    rooms: Vec<collab::Room>,
     docs: Vec<DocState>,
     active: Option<usize>,
     preview_count: u64,

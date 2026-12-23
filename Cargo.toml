@@ -10,6 +10,8 @@ license = "MIT OR Apache-2.0"
 rust-version = "1.100"
 
 [workspace.dependencies]
+# Co-editing (crates/collab): the CRDT version collab and its SDK use.
+loro = "=1.21.2"
 craft-cms = { git = "https://github.com/storytold/craft-libs", rev = "8c495b624d70a1b83269732a2c961e2eee97a558" }
 craft-pdf = { git = "https://github.com/storytold/craft-libs", rev = "8c495b624d70a1b83269732a2c961e2eee97a558", default-features = false, features = ["interpret", "write"] }
 craft-docpath = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "8c495b624d70a1b83269732a2c961e2eee97a558" }
@@ -89,6 +91,7 @@ craft-nightly = { git = "https://github.com/storytold/craft-libs", rev = "8c495b
 # internal
 vectorcraft-color = { path = "crates/color" }
 vectorcraft-doc = { path = "crates/doc" }
+vectorcraft-collab = { path = "crates/collab" }
 vectorcraft-brush = { path = "crates/brush" }
 vectorcraft-trace = { path = "crates/trace" }
 # Without its default `bundled-fonts`: a crate that wants the fonts asks for them (the apps and

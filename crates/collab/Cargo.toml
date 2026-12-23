@@ -1,0 +1,15 @@
+[package]
+name = "vectorcraft-collab"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Real-time co-editing of a VectorCraft document: the document kept in step with a Loro CRDT document"
+
+[lints]
+workspace = true
+
+[dependencies]
+loro = { workspace = true }
+vectorcraft-doc = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
