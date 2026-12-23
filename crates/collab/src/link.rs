@@ -84,6 +84,15 @@ impl Link {
         Link { doc, taken: Arc::new(AtomicI32::new(0)), changed }
     }
 
+    /// A new empty document that only reads: its peer id is fixed, so what is made from one snapshot is
+    /// the same each time. Never send what it writes to a room.
+    pub fn reader() -> Link {
+        let link = Link::new();
+        // Refused only for a document with changes not committed yet.
+        let _ = link.doc.set_peer_id(1);
+        link
+    }
+
     pub fn peer(&self) -> u64 {
         self.doc.peer_id()
     }

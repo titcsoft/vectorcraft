@@ -33,6 +33,7 @@ fn a_native_file_comes_back_native() {
     let file = s.active().map(|d| vectorcraft_format::save(&d.doc, false)).expect("open");
     let room = import(&file, &Limits::default()).expect("import");
     let out = export(&room.snapshot, &Limits::default()).expect("export");
+    assert!(out == export(&room.snapshot, &Limits::default()).expect("export"), "the same file each time");
     let (a, b) = (vectorcraft_format::load(&file).expect("load"), vectorcraft_format::load(&out).expect("load"));
     assert_eq!(a.layers, b.layers);
 }

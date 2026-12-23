@@ -120,7 +120,7 @@ fn failed(e: impl std::fmt::Display) -> String {
 }
 
 fn join(snapshot: &[u8]) -> Result<(Session, u64, Link), Error> {
-    let link = Link::new();
+    let link = Link::reader();
     link.import(snapshot).map_err(|e| Error::Room(failed(e)))?;
     let mut s = Session::new();
     let i = s.collab_join(link.clone(), "Room").map_err(|e| Error::Room(failed(e)))?;
