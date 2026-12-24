@@ -9,8 +9,8 @@ use vectorcraft_doc::{Document, Node};
 
 use crate::link::{Error, Link};
 use crate::order;
-use crate::schema::{FIELD, MAPS, META, NODE, NOT_FIELDS, OWN_FIELDS, OWN_UNKNOWN, PLACE, SCHEMA, SCHEMA_KEY, in_lane, lane};
-use crate::tree::{Flat, ROOT, bare};
+use crate::schema::{FIELD, MAPS, META, NODE, NOT_FIELDS, OWN_FIELDS, OWN_UNKNOWN, PLACE, REQUIRED, SCHEMA, SCHEMA_KEY, in_lane, lane};
+use crate::tree::{Flat, ROOT, bare, rebase};
 
 type Fields = BTreeMap<String, String>;
 
@@ -132,9 +132,40 @@ fn from_fields(fields: &Fields, own: Option<&Document>, next_id: u64) -> Result<
         }
     }
     all.extend(parts.into_iter().map(|(k, v)| (k.to_string(), Value::Object(v))));
+    if REQUIRED.iter().any(|k| !all.contains_key(*k)) {
+        let Value::Object(new) = loro(serde_json::to_value(Document::new(1.0, 1.0)))? else {
+            return Err(Error::Loro("a document is an object".into()));
+        };
+        for (k, v) in new.into_iter().filter(|(k, _)| REQUIRED.contains(&k.as_str())) {
+            all.entry(k).or_insert(v);
+        }
+    }
     all.insert("layers".into(), Value::Array(Vec::new()));
     all.insert("next_id".into(), next_id.into());
     loro(serde_json::from_value(Value::Object(all)))
+}
+
+/// The fields that read. One that does not (written by a newer build, or damaged) is left out as if
+/// nobody had set it, so that it never keeps people out of the room.
+fn readable(mut fields: Fields) -> Fields {
+    if from_fields(&fields, None, 1).is_ok() {
+        return fields;
+    }
+    fields.retain(|k, v| {
+        let one = Fields::from([(k.clone(), std::mem::take(v))]);
+        let reads = from_fields(&one, None, 1);
+        if let Err(e) = &reads {
+            log::warn!("co-editing passes over {k}: {e}");
+        }
+        *v = one.into_values().next().unwrap_or_default();
+        reads.is_ok()
+    });
+    fields
+}
+
+/// An object's id as the room writes it. Another spelling of the same number is no id.
+fn id_of(key: &str) -> Option<u64> {
+    key.parse().ok().filter(|id: &u64| *id != ROOT && id.to_string() == key)
 }
 
 fn check_schema(link: &Link) -> Result<(), Error> {
@@ -254,7 +285,8 @@ impl Replica {
         }
         for id in old.nodes.keys().filter(|id| !new.nodes.contains_key(id)) {
             loro(nodes.delete(&id.to_string()))?;
-            loro(places.delete(&id.to_string()))?;
+            // Its place stays: someone may be putting an object into it right now, which then goes
+            // where it was.
             wrote = true;
         }
         Ok(wrote)
@@ -265,33 +297,29 @@ impl Replica {
         let mut out = Flat::default();
         let nodes = self.link.doc().get_map(NODE);
         nodes.for_each(|k, v| {
-            let Ok(id) = k.parse::<u64>() else { return };
+            let Some(id) = id_of(k) else { return };
             if let Some(o) = old.nodes.get(&id).filter(|_| !changed.contains(k)) {
                 out.nodes.insert(id, o.clone());
             } else if let ValueOrContainer::Value(LoroValue::String(s)) = v {
-                // An object this version can't read is left out, never the whole document.
-                if let Ok(n) = serde_json::from_str::<Node>(&s) {
-                    out.nodes.insert(id, Arc::new(n));
+                // An object this version can't read, or that says it is another, is left out, never
+                // the whole document.
+                if let Ok(n) = serde_json::from_str::<Node>(&s)
+                    && n.id.0 == id
+                {
+                    out.nodes.insert(id, Arc::new(bare(&n)));
                 }
             }
         });
-        let mut parents = HashMap::new();
-        let mut at: Vec<(u64, String, u64)> = Vec::new();
-        for (k, v) in texts(&self.link.doc().get_map(PLACE)) {
-            if let (Ok(id), Some((p, place))) = (k.parse(), v.split_once(' '))
-                && let Ok(p) = p.parse()
-                && out.nodes.contains_key(&id)
-            {
-                parents.insert(id, p);
-                at.push((p, place.into(), id));
-            }
-        }
-        at.sort();
-        for (p, _, id) in at {
-            out.children.entry(p).or_default().push(id);
-        }
-        out.mend_loops(&parents);
+        let places = texts(&self.link.doc().get_map(PLACE)).into_iter().filter_map(|(k, v)| {
+            let (p, place) = v.split_once(' ')?;
+            Some((id_of(&k)?, (p.parse().ok()?, place.to_string())))
+        });
+        out.place(&places.collect());
         out
+    }
+
+    fn shared_fields(&self) -> Fields {
+        readable(texts(&self.link.doc().get_map(FIELD)).into_iter().collect())
     }
 
     /// Takes in what others wrote: into `d` and every document of its history. Returns whether
@@ -307,28 +335,47 @@ impl Replica {
         let of = |map: &str| changed.get(map).unwrap_or(&none);
         let delta = Delta { nodes: of(NODE), places: of(PLACE), fields: of(FIELD) };
         let old = self.synced.clone();
-        let tree = self.read_tree(&flat(&old)?, delta.nodes);
-        let shared: Fields = texts(&self.link.doc().get_map(FIELD)).into_iter().collect();
+        let was = flat(&old)?;
+        let tree = self.read_tree(&was, delta.nodes);
+        let shared = self.shared_fields();
         let mut new = if delta.fields.is_empty() { old.as_ref().clone() } else { from_fields(&shared, Some(&old), old.peek_next_id())? };
         new.layers = tree.build(ROOT);
         let first = lane(self.link.peer());
         free_ids(&mut new, first);
         let new = Arc::new(new);
         self.synced = new.clone();
+        let ids = |keys: &BTreeSet<String>| -> HashSet<u64> { keys.iter().filter_map(|k| id_of(k)).collect() };
+        let (nodes, mut places, index) = (ids(delta.nodes), ids(delta.places), tree.index());
+        // A group that comes back takes in what was in it, though nobody wrote those places.
+        let was = was.index();
+        places.extend(index.iter().filter(|(id, (p, _))| was.get(id).is_some_and(|(q, _)| q != p)).map(|(id, _)| *id));
+        let old_frame = (!delta.fields.is_empty()).then(|| frame(&old));
 
         // Steps share documents, so each is done once and they share the result.
-        let mut done: HashMap<*const Document, Arc<Document>> = HashMap::from([(Arc::as_ptr(&old), new)]);
-        let mut held = vec![old];
+        let mut done: HashMap<*const Document, Arc<Document>> = HashMap::from([(Arc::as_ptr(&old), new.clone())]);
+        let mut held = vec![old.clone()];
         for h in std::iter::once(d).chain(history) {
             let at = Arc::as_ptr(h);
             if let Some(n) = done.get(&at) {
                 *h = n.clone();
                 continue;
             }
-            let mut now = rebase(h, &delta, &tree, &shared)?;
+            let mut now = match &old_frame {
+                None => h.as_ref().clone(),
+                // Most steps changed no field: they take the shared ones as they are.
+                Some(f) if frame(h) == *f => {
+                    let mut now = new.as_ref().clone();
+                    now.set_next_id(h.peek_next_id());
+                    now
+                }
+                Some(_) => rebase_fields(h, delta.fields, &shared)?,
+            };
+            now.layers = if nodes.is_empty() && places.is_empty() { h.layers.clone() } else { rebase(&h.layers, &nodes, &places, &tree, &index) };
             // An object of this person's that someone else changed is now in the steps from before
-            // it was drawn: going back to one must not give its id out again.
-            free_ids(&mut now, first);
+            // it was drawn: going back to one must not give its id out again. The step's own
+            // counter is past the objects it had.
+            let next = if in_lane(first, h.peek_next_id()) { h.peek_next_id() } else { first };
+            now.set_next_id(next.max(new.peek_next_id()));
             let now = Arc::new(now);
             // Keeps the address from being used again while `done` knows it.
             held.push(std::mem::replace(h, now.clone()));
@@ -340,65 +387,23 @@ impl Replica {
     /// The Loro document's document read afresh, to check one kept in step against.
     pub fn materialize(&self) -> Result<Document, Error> {
         check_schema(&self.link)?;
-        let shared: Fields = texts(&self.link.doc().get_map(FIELD)).into_iter().collect();
+        let shared = self.shared_fields();
         let mut d = from_fields(&shared, None, lane(self.link.peer()))?;
         d.layers = self.read_tree(&Flat::default(), &BTreeSet::new()).build(ROOT);
         Ok(d)
     }
 }
 
-/// `d` with what others changed (`delta`) as the shared document has it (`tree`, `shared`).
-fn rebase(d: &Document, delta: &Delta<'_>, tree: &Flat, shared: &Fields) -> Result<Document, Error> {
-    let mut out = if delta.fields.is_empty() {
-        d.clone()
-    } else {
-        let mut mine = fields(&frame(d))?;
-        for k in delta.fields {
-            match shared.get(k) {
-                Some(v) => mine.insert(k.clone(), v.clone()),
-                None => mine.remove(k),
-            };
-        }
-        from_fields(&mine, Some(d), d.peek_next_id())?
-    };
-    if delta.nodes.is_empty() && delta.places.is_empty() {
-        out.layers.clone_from(&d.layers);
-        return Ok(out);
+/// `d` with the `changed` fields as the shared document has them, and no objects.
+fn rebase_fields(d: &Document, changed: &BTreeSet<String>, shared: &Fields) -> Result<Document, Error> {
+    let mut mine = fields(&frame(d))?;
+    for k in changed {
+        match shared.get(k) {
+            Some(v) => mine.insert(k.clone(), v.clone()),
+            None => mine.remove(k),
+        };
     }
-    let mut mine = flat(d)?;
-    let ids = |keys: &BTreeSet<String>| -> HashSet<u64> { keys.iter().filter_map(|k| k.parse().ok()).collect() };
-    let (nodes, mut moved) = (ids(delta.nodes), ids(delta.places));
-    for id in &nodes {
-        match tree.nodes.get(id) {
-            Some(n) => {
-                if mine.nodes.insert(*id, Arc::new(bare(n))).is_none() {
-                    moved.insert(*id);
-                }
-            }
-            None => {
-                mine.nodes.remove(id);
-            }
-        }
-    }
-    for list in mine.children.values_mut() {
-        list.retain(|c| !moved.contains(c));
-    }
-    for (parent, list) in tree.children.iter().filter(|(_, l)| l.iter().any(|c| moved.contains(c))) {
-        // Each goes after the sibling it follows, the ones before it being in place already.
-        let mut after: Option<u64> = None;
-        let into = mine.children.entry(*parent).or_default();
-        for id in list {
-            if moved.contains(id) {
-                let i = after.and_then(|a| into.iter().position(|c| *c == a)).map_or(0, |i| i + 1);
-                into.insert(i, *id);
-            }
-            if into.contains(id) {
-                after = Some(*id);
-            }
-        }
-    }
-    out.layers = mine.build(ROOT);
-    Ok(out)
+    from_fields(&mine, Some(d), d.peek_next_id())
 }
 
 /// Where two documents first differ in what a room holds; `None` when they hold the same.

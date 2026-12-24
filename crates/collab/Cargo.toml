@@ -13,3 +13,4 @@ loro = { workspace = true }
 vectorcraft-doc = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+log = { workspace = true }

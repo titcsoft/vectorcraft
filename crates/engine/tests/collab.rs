@@ -217,3 +217,182 @@ fn random_work_ends_the_same_for_everyone() {
     }
     assert!(done > 1000, "only {done} steps did something");
 }
+
+/// The group that `id` is in.
+fn group_of(p: &Person, id: u64) -> u64 {
+    let mut group = 0;
+    p.d().visit_stored(|n, _| {
+        if n.children().is_some_and(|c| c.iter().any(|x| x.id.0 == id)) {
+            group = n.id.0;
+        }
+    });
+    group
+}
+
+/// Two people, and two objects in a group beside a third.
+fn grouped() -> (Vec<Person>, [u64; 3], u64) {
+    let mut p = room(2, |_| {});
+    let ids = [p[0].rect(10.0), p[0].rect(100.0), p[0].rect(200.0)];
+    sync(&mut p);
+    p[0].select(&ids[..2]);
+    p[0].run("object.group", json!({}));
+    sync(&mut p);
+    let group = group_of(&p[1], ids[0]);
+    (p, ids, group)
+}
+
+#[test]
+fn undoing_a_group_keeps_what_another_person_moved_into_it() {
+    let (mut p, ids, group) = grouped();
+    p[1].run("layer.move", json!({"ids": [ids[2]], "target": group, "place": "inside"}));
+    sync(&mut p);
+    assert_eq!(group_of(&p[0], ids[2]), group);
+    p[0].run("edit.undo", json!({}));
+    sync(&mut p);
+    assert!(p.iter().all(|p| ids.iter().all(|id| p.has(*id))));
+}
+
+#[test]
+fn ungrouping_keeps_what_another_person_moves_in_at_once() {
+    let (mut p, ids, group) = grouped();
+    p[0].select(&[group]);
+    p[0].run("object.ungroup", json!({}));
+    p[1].run("layer.move", json!({"ids": [ids[2]], "target": group, "place": "inside"}));
+    sync(&mut p);
+    assert!(p.iter().all(|p| ids.iter().all(|id| p.has(*id))));
+    // It is where the group was, and can be worked on.
+    p[1].select(&[ids[2]]);
+    p[1].run("object.move", json!({"dx": 5, "dy": 7}));
+    sync(&mut p);
+}
+
+#[test]
+fn a_group_that_comes_back_has_what_was_moved_into_it() {
+    let (mut p, ids, group) = grouped();
+    p[0].select(&[group]);
+    p[0].run("object.ungroup", json!({}));
+    p[1].run("layer.move", json!({"ids": [ids[2]], "target": group, "place": "inside"}));
+    sync(&mut p);
+    p[0].run("edit.undo", json!({}));
+    sync(&mut p);
+    assert!(p.iter().all(|p| group_of(p, ids[0]) == group && p.has(ids[2])));
+}
+
+/// Sends everyone an entry of the room's document that no engine wrote; `None` deletes it.
+/// Returns what was there.
+fn intrude(people: &mut [Person], map: &str, key: &str, value: Option<&str>) -> Option<String> {
+    let link = Link::new();
+    link.import(&people[0].link.snapshot().expect("snapshot")).expect("import");
+    let entries = link.doc().get_map(map);
+    let was = entries.get(key).and_then(|v| v.into_value().ok()).and_then(|v| v.into_string().ok()).map(|s| s.to_string());
+    match value {
+        Some(value) => entries.insert(key, value).expect("writes"),
+        None => entries.delete(key).expect("deletes"),
+    }
+    link.doc().commit();
+    let update = link.take_local().expect("an update");
+    for p in people {
+        p.link.import(&update).expect("import");
+    }
+    was
+}
+
+#[test]
+fn an_entry_that_does_not_read_never_stops_the_room() {
+    let mut p = room(2, |_| {});
+    let a = p[0].rect(10.0);
+    sync(&mut p);
+    let layer = p[0].d().layers[0].id.0;
+    let (object, whole_layer) = (p[0].json(a).to_string(), serde_json::to_string(p[0].d().layers[0].as_ref()).expect("json"));
+    let (on_layer, looped) = (format!("{layer} 9"), "901 9");
+    let entries = [
+        ("field", "artboards", "{\"not\":1}"),
+        ("field", "version", "[]"),
+        ("field", "no such field", "{"),
+        // An object that says it is another, and ids no object may have.
+        ("node", "777", object.as_str()),
+        ("place", "777", on_layer.as_str()),
+        ("node", "0", whole_layer.as_str()),
+        ("place", "0", "0 9"),
+        ("node", "-1", object.as_str()),
+        ("node", "0901", object.as_str()),
+        ("node", "x", "{}"),
+        ("place", "x", "y"),
+        // A layer in itself, and one in an object that holds nothing.
+        ("place", "900", "900 9"),
+        ("place", "901", looped),
+    ];
+    for (map, key, value) in entries {
+        // What was there is put back after, so that each entry is tried alone.
+        let was = intrude(&mut p, map, key, Some(value));
+        sync(&mut p);
+        let b = p[0].rect(50.0);
+        sync(&mut p);
+        assert!(p[1].has(b), "{map} {key} = {value}");
+        let link = Link::new();
+        link.import(&p[1].link.snapshot().expect("snapshot")).expect("import");
+        Session::new().collab_join(link, "Room").unwrap_or_else(|e| panic!("{map} {key} = {value}: {e}"));
+        intrude(&mut p, map, key, was.as_deref());
+        sync(&mut p);
+    }
+    assert!(p.iter().all(|p| p.has(a)));
+}
+
+/// As [`random_work_ends_the_same_for_everyone`], with updates that come late and in part, and
+/// objects moved between groups that others take apart.
+#[test]
+fn random_work_with_late_updates_ends_the_same_for_everyone() {
+    let seeds = std::env::var("VECTORCRAFT_COLLAB_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(60u64);
+    let mut done = 0;
+    for seed in 1..=seeds {
+        let mut r = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let mut p = room(3, |_| {});
+        for i in 0..5 {
+            p[0].rect(f64::from(i) * 60.0);
+        }
+        sync(&mut p);
+        let mut inbox: Vec<Vec<Vec<u8>>> = vec![Vec::new(); 3];
+        for _ in 0..60 {
+            let who = r.below(3);
+            let mut ids = Vec::new();
+            p[who].d().visit_stored(|n, _| ids.push(n.id.0));
+            let (pick, other) = (ids[r.below(ids.len())], ids[r.below(ids.len())]);
+            let place = ["inside", "above", "below"][r.below(3)];
+            let (id, params) = match r.below(12) {
+                0 | 1 => ("shape.rectangle", json!({"x": r.below(300), "y": r.below(200), "width": 20, "height": 20})),
+                2 => ("object.move", json!({"dx": r.below(20), "dy": 3})),
+                3 | 4 => ("object.group", json!({})),
+                5 => ("object.ungroup", json!({})),
+                6 | 7 => ("layer.move", json!({"ids": [pick], "target": other, "place": place})),
+                8 => ("edit.clear", json!({})),
+                9 | 10 => ("edit.undo", json!({})),
+                _ => ("edit.redo", json!({})),
+            };
+            let _ = p[who].s.execute("select.set", &json!({"ids": [pick, other]}));
+            done += usize::from(p[who].s.execute(id, &params).is_ok());
+            if r.below(3) == 0 {
+                continue;
+            }
+            let take = r.below(4).min(inbox[who].len());
+            for b in inbox[who].drain(..take) {
+                p[who].link.import(&b).expect("import");
+            }
+            p[who].s.collab_sync();
+            assert_eq!(p[who].s.collab_stopped(p[who].doc), None, "seed {seed}");
+            assert_eq!(p[who].s.collab_check(p[who].doc), None, "seed {seed}: person {who} is in step with the room");
+            if let Some(b) = p[who].link.take_local() {
+                for (_, to) in inbox.iter_mut().enumerate().filter(|(i, _)| *i != who) {
+                    to.push(b.clone());
+                }
+            }
+        }
+        for (p, inbox) in p.iter_mut().zip(inbox) {
+            for b in inbox {
+                p.link.import(&b).expect("import");
+            }
+        }
+        sync(&mut p);
+        sync(&mut p);
+    }
+    assert!(done > 20 * usize::try_from(seeds).expect("a count"), "only {done} steps did something");
+}

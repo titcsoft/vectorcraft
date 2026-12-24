@@ -1,5 +1,6 @@
 //! The document's tree of objects as flat lists, and back.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -59,51 +60,122 @@ impl Flat {
             .collect()
     }
 
-    fn reachable(&self) -> HashSet<u64> {
-        let mut seen = HashSet::new();
-        let mut todo = vec![ROOT];
+    /// Adds the objects under `id`, and `id`, to `seen`.
+    fn reach(&self, id: u64, seen: &mut HashSet<u64>) {
+        let mut todo = vec![id];
         while let Some(p) = todo.pop() {
-            for id in self.list(p) {
-                if self.nodes.contains_key(id) && seen.insert(*id) {
-                    todo.push(*id);
-                }
+            if seen.insert(p) {
+                todo.extend(self.list(p).iter().filter(|c| self.nodes.contains_key(c)));
             }
         }
-        seen
+    }
+
+    fn holds(&self, id: u64) -> bool {
+        id == ROOT || self.nodes.get(&id).is_some_and(|n| n.children().is_some())
+    }
+
+    /// The bottom layer, where an object goes that has no place left.
+    fn bottom_layer(&self) -> Option<u64> {
+        self.list(ROOT).iter().find(|l| self.holds(**l)).copied()
+    }
+
+    /// Lists the objects under their parents by `places`, which also keeps the places of deleted
+    /// objects. An object whose parent someone deleted at the same moment goes where that parent
+    /// was, in the nearest group or layer that is left, on every replica alike.
+    pub fn place(&mut self, places: &HashMap<u64, (u64, String)>) {
+        let mut parents = HashMap::new();
+        let mut at: Vec<(u64, &str, u64)> = Vec::new();
+        let mut homeless = Vec::new();
+        for id in self.nodes.keys() {
+            let Some((mut parent, place)) = places.get(id).map(|(p, place)| (*p, place.as_str())) else { continue };
+            let mut place = place;
+            let mut seen = HashSet::new();
+            while !self.holds(parent) {
+                match places.get(&parent).filter(|_| seen.insert(parent)) {
+                    Some((up, there)) => (parent, place) = (*up, there),
+                    None => (parent, place) = (ROOT, ""),
+                }
+            }
+            if parent == ROOT && !self.nodes.get(id).is_some_and(|n| n.is_layer()) && places.get(id).is_some_and(|(p, _)| *p != ROOT) {
+                homeless.push(*id);
+                continue;
+            }
+            parents.insert(*id, parent);
+            at.push((parent, place, *id));
+        }
+        at.sort_unstable();
+        for (p, _, id) in at {
+            self.children.entry(p).or_default().push(id);
+        }
+        homeless.sort_unstable();
+        if let Some(layer) = self.bottom_layer() {
+            for id in homeless {
+                parents.insert(id, layer);
+                self.children.entry(layer).or_default().push(id);
+            }
+        }
+        self.mend_loops(&parents);
+        self.cut_below(MAX_DEPTH);
     }
 
     /// Two people who each put one group into the other's leave a loop that hangs from nothing.
     /// Its object with the lowest id goes on top of the bottom layer, on every replica alike.
-    pub fn mend_loops(&mut self, parents: &HashMap<u64, u64>) {
-        let mut reachable = self.reachable();
-        let mut lost: Vec<u64> = self.nodes.keys().filter(|id| !reachable.contains(id)).copied().collect();
+    fn mend_loops(&mut self, parents: &HashMap<u64, u64>) {
+        let mut reachable = HashSet::new();
+        self.reach(ROOT, &mut reachable);
+        let mut lost: Vec<u64> = parents.keys().filter(|id| !reachable.contains(id)).copied().collect();
         lost.sort_unstable();
+        let mut checked = HashSet::new();
         for id in lost {
-            if reachable.contains(&id) || !in_loop(id, parents) {
+            if reachable.contains(&id) || !in_loop(id, parents, &mut checked) {
                 continue;
             }
-            let Some(layer) = self.list(ROOT).iter().find(|l| self.nodes.get(l).is_some_and(|n| n.children().is_some())).copied() else { return };
+            let Some(layer) = self.bottom_layer() else { return };
             if let Some(list) = parents.get(&id).and_then(|p| self.children.get_mut(p)) {
                 list.retain(|c| *c != id);
             }
             self.children.entry(layer).or_default().push(id);
-            reachable = self.reachable();
+            self.reach(id, &mut reachable);
         }
+    }
+
+    /// Leaves out what is nested deeper than `depth`: walking it would overflow the stack.
+    fn cut_below(&mut self, depth: usize) {
+        let mut level = vec![ROOT];
+        for _ in 0..depth {
+            level = level.iter().flat_map(|p| self.list(*p)).copied().collect();
+            if level.is_empty() {
+                return;
+            }
+        }
+        for id in level {
+            self.children.remove(&id);
+        }
+    }
+
+    /// Where each object is: its parent and its index there.
+    pub fn index(&self) -> HashMap<u64, (u64, usize)> {
+        self.children.iter().flat_map(|(p, list)| list.iter().enumerate().map(|(i, id)| (*id, (*p, i)))).collect()
     }
 }
 
-fn in_loop(id: u64, parents: &HashMap<u64, u64>) -> bool {
+/// How deep groups may nest in a room.
+const MAX_DEPTH: usize = 256;
+
+/// Whether `id` is in a loop of parents. `checked` holds the objects already found to be in none.
+fn in_loop(id: u64, parents: &HashMap<u64, u64>, checked: &mut HashSet<u64>) -> bool {
     let mut seen = HashSet::new();
     let mut at = id;
     while let Some(p) = parents.get(&at) {
         if *p == id {
             return true;
         }
-        if !seen.insert(*p) {
-            return false;
+        if checked.contains(p) || !seen.insert(*p) {
+            break;
         }
         at = *p;
     }
+    checked.insert(id);
     false
 }
 
@@ -114,4 +186,223 @@ pub(crate) fn bare(node: &Node) -> Node {
         c.clear();
     }
     n
+}
+
+/// An earlier document of this person's (an undo step) with what others changed since: `nodes` and
+/// `places` are the objects whose content and place they wrote, `tree` is the shared document and
+/// `at` its [`Flat::index`].
+///
+/// A step can lack the group an object now is in, because this person made the group later. The
+/// object then stays where the step has it, or goes where the group is: a step never lacks an
+/// object of another person's, or going back to it would delete that object for everyone.
+pub(crate) fn rebase(
+    layers: &[Arc<Node>],
+    nodes: &HashSet<u64>,
+    places: &HashSet<u64>,
+    tree: &Flat,
+    at: &HashMap<u64, (u64, usize)>,
+) -> Vec<Arc<Node>> {
+    let mut step = Step::default();
+    step.lists.insert(ROOT, Cow::Borrowed(layers));
+    let mut todo = vec![(ROOT, layers)];
+    while let Some((parent, list)) = todo.pop() {
+        for n in list {
+            let id = n.id.0;
+            if nodes.contains(&id) || places.contains(&id) {
+                step.held.insert(id, (n.clone(), parent));
+            }
+            if let Some(c) = n.children() {
+                step.up.insert(id, parent);
+                step.lists.insert(id, Cow::Borrowed(c.as_slice()));
+                todo.push((id, c));
+            }
+        }
+    }
+    let mut out: HashSet<u64> = HashSet::new();
+    let mut moved: HashSet<u64> = places.iter().filter(|id| tree.nodes.contains_key(id)).copied().collect();
+    for id in nodes {
+        let now = tree.nodes.get(id);
+        if now.is_none_or(|n| n.children().is_none())
+            && let Some(list) = step.lists.remove(id)
+        {
+            for c in list.iter() {
+                moved.insert(c.id.0);
+                step.held.entry(c.id.0).or_insert((c.clone(), *id));
+            }
+        }
+        match now {
+            Some(n) => {
+                if n.children().is_some() {
+                    step.lists.entry(*id).or_default();
+                }
+                match step.held.get_mut(id) {
+                    Some(held) => held.0 = n.clone(),
+                    None => {
+                        step.held.insert(*id, (n.clone(), GONE));
+                        moved.insert(*id);
+                    }
+                }
+            }
+            None => {
+                out.insert(*id);
+            }
+        }
+    }
+    moved.retain(|id| !out.contains(id) && step.held.contains_key(id));
+
+    // By depth in the shared tree, so that a group is in its place before what is in it.
+    let mut order: Vec<(usize, u64)> = moved.iter().map(|id| (depth(*id, at), *id)).collect();
+    order.sort_unstable();
+    let mut into: HashMap<u64, Vec<u64>> = HashMap::new();
+    for (_, id) in order {
+        let was = step.held.get(&id).map_or(GONE, |h| h.1);
+        let want = at.get(&id).map(|(p, _)| *p);
+        let stays = step.lists.contains_key(&was);
+        let to = match want {
+            Some(p) if step.lists.contains_key(&p) && !step.under(p, id) => p,
+            _ if stays => {
+                moved.remove(&id);
+                continue;
+            }
+            Some(p) => step.nearest(p, |x| at.get(&x).map(|(p, _)| *p)),
+            None => step.nearest(was, |x| step.up.get(&x).copied()),
+        };
+        let layer = step.held.get(&id).is_some_and(|h| h.0.is_layer());
+        let to =
+            if (to == ROOT && !layer && want != Some(ROOT)) || step.under(to, id) { step.bottom_layer(&out, &moved).unwrap_or(ROOT) } else { to };
+        if step.lists.contains_key(&id) {
+            step.up.insert(id, to);
+        }
+        into.entry(to).or_default().push(id);
+    }
+    // Only the lists that change are copied: a step can hold a great many objects.
+    let mut changed: HashSet<u64> = step.held.values().map(|(_, was)| *was).collect();
+    for id in &changed {
+        let Some(list) = step.lists.get_mut(id).map(Cow::to_mut) else { continue };
+        list.retain(|c| !moved.contains(&c.id.0) && !out.contains(&c.id.0));
+        for c in list.iter_mut().filter(|c| nodes.contains(&c.id.0)) {
+            if let Some((now, _)) = step.held.get(&c.id.0) {
+                *c = now.clone();
+            }
+        }
+    }
+    for (parent, mut ids) in into {
+        let Some(list) = step.lists.get_mut(&parent).map(Cow::to_mut) else { continue };
+        changed.insert(parent);
+        ids.sort_unstable_by_key(|id| at.get(id).filter(|(p, _)| *p == parent).map_or((1, 0, *id), |(_, i)| (0, *i, *id)));
+        // Each goes after the sibling it follows in the shared tree.
+        let have: HashSet<u64> = list.iter().map(|c| c.id.0).collect();
+        let siblings = tree.list(parent);
+        let mut after: HashMap<u64, Vec<Arc<Node>>> = HashMap::new();
+        let mut last = Vec::new();
+        for id in ids {
+            let Some((node, _)) = step.held.get(&id) else { continue };
+            match at.get(&id).filter(|(p, _)| *p == parent) {
+                Some((_, i)) => {
+                    let before = siblings.get(..*i).and_then(|s| s.iter().rev().find(|s| have.contains(s))).copied();
+                    after.entry(before.unwrap_or(GONE)).or_default().push(node.clone());
+                }
+                None => last.push(node.clone()),
+            }
+        }
+        let mut new = after.remove(&GONE).unwrap_or_default();
+        for c in list.drain(..) {
+            let id = c.id.0;
+            new.push(c);
+            new.extend(after.remove(&id).unwrap_or_default());
+        }
+        new.extend(last);
+        *list = new;
+    }
+    changed.extend(nodes);
+    let mut dirty: HashSet<u64> = HashSet::new();
+    for id in changed {
+        let mut at = Some(id);
+        while let Some(id) = at.filter(|id| dirty.insert(*id)) {
+            at = step.up.get(&id).copied();
+        }
+    }
+    step.build(ROOT, &dirty)
+}
+
+/// No object: ids end far below it.
+const GONE: u64 = u64::MAX;
+
+fn depth(id: u64, at: &HashMap<u64, (u64, usize)>) -> usize {
+    let mut at_id = id;
+    (0..MAX_DEPTH)
+        .find(|_| match at.get(&at_id) {
+            Some((p, _)) => {
+                at_id = *p;
+                false
+            }
+            None => true,
+        })
+        .unwrap_or(MAX_DEPTH)
+}
+
+/// An earlier document, its lists of objects apart from each other.
+#[derive(Default)]
+struct Step<'a> {
+    lists: HashMap<u64, Cow<'a, [Arc<Node>]>>,
+    /// The parent of each object that can hold others.
+    up: HashMap<u64, u64>,
+    /// The objects others changed, and the parent the step has each in.
+    held: HashMap<u64, (Arc<Node>, u64)>,
+}
+
+impl Step<'_> {
+    /// Whether `id` is `under` or inside it.
+    fn under(&self, id: u64, under: u64) -> bool {
+        let mut at = id;
+        for _ in 0..=self.up.len() {
+            if at == under {
+                return true;
+            }
+            match self.up.get(&at) {
+                Some(p) => at = *p,
+                None => return false,
+            }
+        }
+        false
+    }
+
+    /// `id`, or the nearest above it that the step has.
+    fn nearest(&self, id: u64, up: impl Fn(u64) -> Option<u64>) -> u64 {
+        let mut at = id;
+        for _ in 0..=MAX_DEPTH {
+            if self.lists.contains_key(&at) {
+                return at;
+            }
+            match up(at) {
+                Some(p) => at = p,
+                None => return ROOT,
+            }
+        }
+        ROOT
+    }
+
+    fn bottom_layer(&self, out: &HashSet<u64>, moved: &HashSet<u64>) -> Option<u64> {
+        let top = self.lists.get(&ROOT)?;
+        top.iter().map(|n| n.id.0).find(|id| self.lists.contains_key(id) && !out.contains(id) && !moved.contains(id))
+    }
+
+    /// The objects under `parent`. Those not in `dirty` are as their nodes have them.
+    fn build(&self, parent: u64, dirty: &HashSet<u64>) -> Vec<Arc<Node>> {
+        let list = self.lists.get(&parent).map(Cow::as_ref).unwrap_or_default();
+        list.iter()
+            .map(|node| {
+                let Some(had) = node.children().filter(|_| dirty.contains(&node.id.0)) else { return node.clone() };
+                let now = self.build(node.id.0, dirty);
+                if had.len() == now.len() && had.iter().zip(&now).all(|(a, b)| Arc::ptr_eq(a, b)) {
+                    return node.clone();
+                }
+                let mut n = node.as_ref().clone();
+                if let Some(c) = n.children_mut() {
+                    *c = now;
+                }
+                Arc::new(n)
+            })
+            .collect()
+    }
 }

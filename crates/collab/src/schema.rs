@@ -12,7 +12,9 @@
 //! | `place` | object id → `<parent id> <place>` ([`crate::order`]); the parent of a top-level layer is `0` |
 //! | `field` | every other part of the document by its name in the saved file, as JSON; an entry of `images` and `unknown` has one of its own (`images/<key>`) |
 //!
-//! An object exists while it has an entry in both `node` and `place` and its parent exists.
+//! An object exists while it has an entry in both `node` and `place`. A deleted object's place stays,
+//! so that what someone put into it at the same moment goes where it was. An entry that does not
+//! read is passed over.
 //!
 //! A replica gives new objects ids from a lane of its own ([`lane`]), so two people who draw at
 //! once never use one id for two objects.
@@ -36,6 +38,9 @@ pub(crate) const OWN_FIELDS: [&str; 5] = ["last_view", "layers_open", "transpare
 pub(crate) const OWN_UNKNOWN: [&str; 2] = ["currentBrush", "currentSymbol"];
 /// Fields that are maps, written an entry at a time.
 pub(crate) const MAPS: [&str; 2] = ["images", "unknown"];
+
+/// Fields a document does not read without.
+pub(crate) const REQUIRED: [&str; 2] = ["version", "artboards"];
 
 const LANE: u64 = 1 << 32;
 
