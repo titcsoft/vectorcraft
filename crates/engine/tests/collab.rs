@@ -312,6 +312,36 @@ fn bringing_a_group_back_shows_everyone_the_same_and_loses_nothing_after() {
 }
 
 #[test]
+fn what_is_drawn_after_undoing_a_group_takes_nothing_of_others_along() {
+    // In the frame after the undo, or in the same one.
+    for frames in [true, false] {
+        let mut p = room(2, |_| {});
+        let first = p[0].d().layers[0].id.0;
+        let second = p[0].run("layer.new", json!({}))["id"].as_u64().expect("an id");
+        p[0].run("layer.setCurrent", json!({"id": first}));
+        let [c, a, b] = [p[0].rect(10.0), p[0].rect(100.0), p[0].rect(200.0)];
+        sync(&mut p);
+        p[0].select(&[a, b]);
+        p[0].run("object.group", json!({}));
+        sync(&mut p);
+        let group = group_of(&p[1], a);
+        p[1].run("layer.move", json!({"ids": [c], "target": group, "place": "inside"}));
+        p[0].run("edit.undo", json!({}));
+        if frames {
+            sync(&mut p);
+        }
+        p[0].run("layer.setCurrent", json!({"id": second}));
+        let new = p[0].rect(300.0);
+        assert_ne!(new, group);
+        sync(&mut p);
+        assert_eq!((group_of(&p[0], c), group_of(&p[1], c)), (first, first));
+        p[0].run("layer.delete", json!({"ids": [second]}));
+        sync(&mut p);
+        assert!(p[0].has(c) && p[1].has(c));
+    }
+}
+
+#[test]
 fn moving_one_of_two_groups_out_of_a_loop_shows_everyone_the_same() {
     let (mut p, _, one) = grouped();
     let more = [p[0].rect(10.0), p[0].rect(100.0)];

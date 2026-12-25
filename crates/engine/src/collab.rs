@@ -39,6 +39,13 @@ fn in_editing_mode(d: &Document) -> bool {
     d.symbol_edit.is_some() || d.mask_edit.is_some() || d.pattern_edit.is_some()
 }
 
+/// Lets `st` give out only ids that no object of its room has had ([`Replica::own_ids`]).
+fn own_ids(st: &mut crate::DocState, replica: &Replica) {
+    let was = Arc::as_ptr(&st.doc);
+    replica.own_ids(&mut st.doc);
+    st.history.rebind_bookmarks(was, &st.doc);
+}
+
 impl Session {
     fn room(&self, doc: u64) -> Option<&Room> {
         self.rooms.iter().find(|r| r.doc == doc)
@@ -89,6 +96,14 @@ impl Session {
         self.active().and_then(|s| self.room(s.uid)).is_some_and(|r| r.read_only || r.stopped.is_some())
     }
 
+    /// Before a command: one before it, in the same frame, can have been an undo.
+    pub(crate) fn collab_own_ids(&mut self) {
+        let Some(st) = self.active.and_then(|i| self.docs.get_mut(i)) else { return };
+        if let Some(room) = self.rooms.iter().find(|r| r.doc == st.uid && r.stopped.is_none() && !r.read_only) {
+            own_ids(st, &room.replica);
+        }
+    }
+
     /// Refuses a command that edits the active document where this person only reads it.
     pub(crate) fn collab_refusal(&self, id: &str, journal: bool) -> Result<()> {
         let looks = ["select.", "view.", "window.", "prefs.", "file.", "export.", "clipboard.copy", "edit.copy"];
@@ -135,7 +150,7 @@ impl Session {
                 }
             } else {
                 room.replica.flush(&st.doc)?;
-                room.replica.own_ids(&mut st.doc);
+                own_ids(st, &room.replica);
             }
         }
         if let Some(extra) = st.history.undo.len().checked_sub(ROOM_UNDO) {

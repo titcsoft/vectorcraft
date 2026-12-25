@@ -28,6 +28,8 @@ pub struct Replica {
     /// The last flush put objects of others elsewhere than `synced` has them. The next apply takes
     /// that in.
     behind: bool,
+    /// The next id of this replica's lane that no flushed document has given out.
+    next_id: u64,
 }
 
 impl std::fmt::Debug for Replica {
@@ -188,7 +190,7 @@ impl Replica {
         }
         let new = flat(d)?;
         loro(link.doc().get_map(META).insert(SCHEMA_KEY, i64::from(SCHEMA)))?;
-        let r = Replica { link, synced: d.clone(), behind: false };
+        let r = Replica { link, synced: d.clone(), behind: false, next_id: 0 };
         r.write_tree(&Flat::default(), &new)?;
         r.write_fields(&Fields::new(), &fields(&frame(d))?)?;
         r.link.doc().commit();
@@ -199,7 +201,7 @@ impl Replica {
     pub fn join(link: Link) -> Result<(Replica, Arc<Document>), Error> {
         check_schema(&link)?;
         link.take_changed();
-        let mut r = Replica { link, synced: Arc::new(Document::new(1.0, 1.0)), behind: false };
+        let mut r = Replica { link, synced: Arc::new(Document::new(1.0, 1.0)), behind: false, next_id: 0 };
         let d = Arc::new(r.materialize()?);
         r.synced = d.clone();
         Ok((r, d))
@@ -213,12 +215,17 @@ impl Replica {
         &self.synced
     }
 
-    /// Makes `d` number its next objects from this replica's lane. An undo or a check of the
-    /// whole document can leave the counter outside it.
+    /// Makes `d` number its next objects from this replica's lane, with ids no object of the room
+    /// has had. A check of the whole document can leave the counter outside the lane, and an undo
+    /// takes it back: but others can still have put something into the group that is undone, and
+    /// that would go into the object that got the group's id.
     pub fn own_ids(&self, d: &mut Arc<Document>) {
         let first = lane(self.link.peer());
         if !in_lane(first, d.peek_next_id()) {
             free_ids(Arc::make_mut(d), first);
+        }
+        if d.peek_next_id() < self.next_id {
+            Arc::make_mut(d).raise_next_id(self.next_id);
         }
     }
 
@@ -228,6 +235,9 @@ impl Replica {
     pub fn flush(&mut self, d: &Arc<Document>) -> Result<bool, Error> {
         if Arc::ptr_eq(d, &self.synced) {
             return Ok(false);
+        }
+        if in_lane(lane(self.link.peer()), d.peek_next_id()) {
+            self.next_id = self.next_id.max(d.peek_next_id());
         }
         let mut wrote = false;
         if d.layers.len() != self.synced.layers.len() || d.layers.iter().zip(&self.synced.layers).any(|(a, b)| !Arc::ptr_eq(a, b)) {
