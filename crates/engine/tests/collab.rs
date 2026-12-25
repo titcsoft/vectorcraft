@@ -1,4 +1,5 @@
 //! Two and more people in one room: sessions that exchange only the bytes a server relays.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, NodeId};
@@ -276,6 +277,57 @@ fn a_group_that_comes_back_has_what_was_moved_into_it() {
     p[0].run("edit.undo", json!({}));
     sync(&mut p);
     assert!(p.iter().all(|p| group_of(p, ids[0]) == group && p.has(ids[2])));
+}
+
+/// Whether `id` is in `group`, or in a group in it.
+fn inside(p: &Person, id: u64, group: u64) -> bool {
+    let up = std::iter::successors(Some(id), |id| Some(group_of(p, *id)).filter(|up| *up != 0));
+    up.skip(1).any(|up| up == group)
+}
+
+#[test]
+fn bringing_a_group_back_shows_everyone_the_same_and_loses_nothing_after() {
+    for taken_apart in ["object.ungroup", "edit.clear"] {
+        let (mut p, ids, group) = grouped();
+        let more = [p[0].rect(10.0), p[0].rect(100.0)];
+        p[0].select(&more);
+        p[0].run("object.group", json!({}));
+        sync(&mut p);
+        let outer = group_of(&p[1], more[0]);
+        p[1].run("layer.move", json!({"ids": [group], "target": outer, "place": "inside"}));
+        p[1].run("layer.move", json!({"ids": [ids[2]], "target": group, "place": "inside"}));
+        p[0].select(&[group]);
+        p[0].run(taken_apart, json!({}));
+        sync(&mut p);
+        assert!(p.iter().all(|p| p.has(ids[2])), "{taken_apart}");
+        // The room puts the object into the group again, and so does the page that undid.
+        p[0].run("edit.undo", json!({}));
+        sync(&mut p);
+        let goes = inside(&p[0], ids[2], outer);
+        p[0].select(&[outer]);
+        p[0].run("edit.clear", json!({}));
+        sync(&mut p);
+        assert!(p.iter().all(|p| p.has(ids[2]) != goes), "{taken_apart}: only what was seen in the group goes with it");
+    }
+}
+
+#[test]
+fn moving_one_of_two_groups_out_of_a_loop_shows_everyone_the_same() {
+    let (mut p, _, one) = grouped();
+    let more = [p[0].rect(10.0), p[0].rect(100.0)];
+    p[0].select(&more);
+    p[0].run("object.group", json!({}));
+    p[0].run("layer.new", json!({}));
+    sync(&mut p);
+    let two = group_of(&p[1], more[0]);
+    let top = p[0].d().layers.last().expect("a layer").id.0;
+    p[0].run("layer.move", json!({"ids": [one], "target": two, "place": "inside"}));
+    p[1].run("layer.move", json!({"ids": [two], "target": one, "place": "inside"}));
+    sync(&mut p);
+    let inner = if inside(&p[0], one, two) { one } else { two };
+    p[0].run("layer.move", json!({"ids": [inner], "target": top, "place": "inside"}));
+    sync(&mut p);
+    assert!(p.iter().all(|p| p.has(one) && p.has(two)));
 }
 
 /// Sends everyone an entry of the room's document that no engine wrote; `None` deletes it.

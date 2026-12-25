@@ -25,6 +25,9 @@ pub struct Replica {
     link: Link,
     /// The document as the Loro document has it.
     synced: Arc<Document>,
+    /// The last flush put objects of others elsewhere than `synced` has them. The next apply takes
+    /// that in.
+    behind: bool,
 }
 
 impl std::fmt::Debug for Replica {
@@ -185,7 +188,7 @@ impl Replica {
         }
         let new = flat(d)?;
         loro(link.doc().get_map(META).insert(SCHEMA_KEY, i64::from(SCHEMA)))?;
-        let r = Replica { link, synced: d.clone() };
+        let r = Replica { link, synced: d.clone(), behind: false };
         r.write_tree(&Flat::default(), &new)?;
         r.write_fields(&Fields::new(), &fields(&frame(d))?)?;
         r.link.doc().commit();
@@ -196,7 +199,7 @@ impl Replica {
     pub fn join(link: Link) -> Result<(Replica, Arc<Document>), Error> {
         check_schema(&link)?;
         link.take_changed();
-        let mut r = Replica { link, synced: Arc::new(Document::new(1.0, 1.0)) };
+        let mut r = Replica { link, synced: Arc::new(Document::new(1.0, 1.0)), behind: false };
         let d = Arc::new(r.materialize()?);
         r.synced = d.clone();
         Ok((r, d))
@@ -219,14 +222,18 @@ impl Replica {
         }
     }
 
-    /// Writes what `d` changed since the last flush or apply. Returns whether anything did.
+    /// Writes what `d` changed since the last flush or apply. Returns whether anything did. An
+    /// [`Replica::apply`] must follow: a group that `d` brings back or moves can take along what
+    /// others put into it.
     pub fn flush(&mut self, d: &Arc<Document>) -> Result<bool, Error> {
         if Arc::ptr_eq(d, &self.synced) {
             return Ok(false);
         }
         let mut wrote = false;
         if d.layers.len() != self.synced.layers.len() || d.layers.iter().zip(&self.synced.layers).any(|(a, b)| !Arc::ptr_eq(a, b)) {
-            wrote |= self.write_tree(&flat(&self.synced)?, &flat(d)?)?;
+            let (old, new) = (flat(&self.synced)?, flat(d)?);
+            wrote |= self.write_tree(&old, &new)?;
+            self.behind |= new.holders_changed(&old) && !self.read_tree(&new, &BTreeSet::new()).same_places(&new);
         }
         let (old, new) = (frame(&self.synced), frame(d));
         if old != new {
@@ -327,7 +334,7 @@ impl Replica {
     /// others changed that very part.
     pub fn apply<'a>(&mut self, d: &'a mut Arc<Document>, history: impl IntoIterator<Item = &'a mut Arc<Document>>) -> Result<bool, Error> {
         let changed = self.link.take_changed();
-        if changed.values().all(BTreeSet::is_empty) {
+        if !std::mem::take(&mut self.behind) && changed.values().all(BTreeSet::is_empty) {
             return Ok(false);
         }
         check_schema(&self.link)?;
@@ -345,9 +352,11 @@ impl Replica {
         let new = Arc::new(new);
         self.synced = new.clone();
         let ids = |keys: &BTreeSet<String>| -> HashSet<u64> { keys.iter().filter_map(|k| id_of(k)).collect() };
-        let (nodes, mut places, index) = (ids(delta.nodes), ids(delta.places), tree.index());
-        // A group that comes back takes in what was in it, though nobody wrote those places.
+        let (mut nodes, mut places, index) = (ids(delta.nodes), ids(delta.places), tree.index());
+        // A group that comes back takes in what was in it, though nobody wrote those places. An
+        // object that had no layer left shows again with a new one.
         let was = was.index();
+        nodes.extend(index.keys().filter(|id| !was.contains_key(id)));
         places.extend(index.iter().filter(|(id, (p, _))| was.get(id).is_some_and(|(q, _)| q != p)).map(|(id, _)| *id));
         let old_frame = (!delta.fields.is_empty()).then(|| frame(&old));
 

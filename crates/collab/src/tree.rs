@@ -86,17 +86,11 @@ impl Flat {
         let mut parents = HashMap::new();
         let mut at: Vec<(u64, &str, u64)> = Vec::new();
         let mut homeless = Vec::new();
+        let mut gone = HashMap::new();
         for id in self.nodes.keys() {
-            let Some((mut parent, place)) = places.get(id).map(|(p, place)| (*p, place.as_str())) else { continue };
-            let mut place = place;
-            let mut seen = HashSet::new();
-            while !self.holds(parent) {
-                match places.get(&parent).filter(|_| seen.insert(parent)) {
-                    Some((up, there)) => (parent, place) = (*up, there),
-                    None => (parent, place) = (ROOT, ""),
-                }
-            }
-            if parent == ROOT && !self.nodes.get(id).is_some_and(|n| n.is_layer()) && places.get(id).is_some_and(|(p, _)| *p != ROOT) {
+            let Some((under, place)) = places.get(id) else { continue };
+            let (parent, place) = if self.holds(*under) { (*under, place.as_str()) } else { self.left_of(*under, places, &mut gone) };
+            if parent == ROOT && !self.nodes.get(id).is_some_and(|n| n.is_layer()) && *under != ROOT {
                 homeless.push(*id);
                 continue;
             }
@@ -118,6 +112,62 @@ impl Flat {
         self.cut_below(MAX_DEPTH);
     }
 
+    /// The nearest object above the deleted `id` that is left, and the place there of what was
+    /// deleted under it. `gone` keeps the answers, so that a long chain is walked once.
+    fn left_of<'a>(&self, id: u64, places: &'a HashMap<u64, (u64, String)>, gone: &mut HashMap<u64, (u64, &'a str)>) -> (u64, &'a str) {
+        let mut walked = Vec::new();
+        let mut at = id;
+        let left = loop {
+            if let Some(known) = gone.get(&at) {
+                break *known;
+            }
+            // Until the walk ends, what it passes counts as having nothing left above it: a loop.
+            gone.insert(at, (ROOT, ""));
+            walked.push(at);
+            match places.get(&at) {
+                Some((up, place)) if self.holds(*up) => break (*up, place.as_str()),
+                Some((up, _)) => at = *up,
+                None => break (ROOT, ""),
+            }
+        };
+        gone.extend(walked.into_iter().map(|id| (id, left)));
+        left
+    }
+
+    /// Whether what holds others changed from `was` to this: a group or layer that came, went or
+    /// moved, or an object that began or ceased to hold others. The places of others can then mean
+    /// something else, though nobody wrote them.
+    pub fn holders_changed(&self, was: &Flat) -> bool {
+        let moved = |a: &Flat, b: &Flat| {
+            a.children.iter().any(|(parent, list)| {
+                let other = b.list(*parent);
+                list.as_slice() != other
+                    && (*parent == ROOT || {
+                        let other: HashSet<&u64> = other.iter().collect();
+                        list.iter().any(|id| a.holds(*id) && !other.contains(id))
+                    })
+            })
+        };
+        moved(self, was)
+            || moved(was, self)
+            || self
+                .nodes
+                .iter()
+                .any(|(id, n)| was.nodes.get(id).is_some_and(|o| !Arc::ptr_eq(o, n) && o.children().is_some() != n.children().is_some()))
+    }
+
+    /// Whether the same objects are in the same places.
+    pub fn same_places(&self, other: &Flat) -> bool {
+        let mut todo = vec![ROOT];
+        while let Some(parent) = todo.pop() {
+            if self.list(parent) != other.list(parent) {
+                return false;
+            }
+            todo.extend(self.list(parent));
+        }
+        true
+    }
+
     /// Two people who each put one group into the other's leave a loop that hangs from nothing.
     /// Its object with the lowest id goes on top of the bottom layer, on every replica alike.
     fn mend_loops(&mut self, parents: &HashMap<u64, u64>) {
@@ -125,9 +175,9 @@ impl Flat {
         self.reach(ROOT, &mut reachable);
         let mut lost: Vec<u64> = parents.keys().filter(|id| !reachable.contains(id)).copied().collect();
         lost.sort_unstable();
-        let mut checked = HashSet::new();
+        let loops = in_loops(&lost, parents);
         for id in lost {
-            if reachable.contains(&id) || !in_loop(id, parents, &mut checked) {
+            if reachable.contains(&id) || !loops.contains(&id) {
                 continue;
             }
             let Some(layer) = self.bottom_layer() else { return };
@@ -162,21 +212,26 @@ impl Flat {
 /// How deep groups may nest in a room.
 const MAX_DEPTH: usize = 256;
 
-/// Whether `id` is in a loop of parents. `checked` holds the objects already found to be in none.
-fn in_loop(id: u64, parents: &HashMap<u64, u64>, checked: &mut HashSet<u64>) -> bool {
+/// Those of `ids`, and of what is above them, that are in a loop of parents.
+fn in_loops(ids: &[u64], parents: &HashMap<u64, u64>) -> HashSet<u64> {
+    let mut loops = HashSet::new();
     let mut seen = HashSet::new();
-    let mut at = id;
-    while let Some(p) = parents.get(&at) {
-        if *p == id {
-            return true;
+    for id in ids {
+        let mut walked = Vec::new();
+        let mut at = *id;
+        while seen.insert(at) {
+            walked.push(at);
+            match parents.get(&at) {
+                Some(p) => at = *p,
+                None => break,
+            }
         }
-        if checked.contains(p) || !seen.insert(*p) {
-            break;
+        // The walk came back to something it passed itself: from there on it is a loop.
+        if let Some(start) = walked.iter().position(|w| *w == at).filter(|_| parents.contains_key(&at)) {
+            loops.extend(walked.drain(start..));
         }
-        at = *p;
     }
-    checked.insert(id);
-    false
+    loops
 }
 
 /// `node` without its children.
@@ -404,5 +459,51 @@ impl Step<'_> {
                 Arc::new(n)
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use vectorcraft_doc::{LayerColor, NodeId};
+
+    use super::*;
+
+    const LAYER: u64 = 1;
+
+    fn placed(groups: impl IntoIterator<Item = u64>, places: impl IntoIterator<Item = (u64, u64)>) -> Flat {
+        let mut flat = Flat::default();
+        flat.nodes.insert(LAYER, Arc::new(Node::layer(NodeId(LAYER), "Layer 1", LayerColor::Preset(0))));
+        flat.nodes.extend(groups.into_iter().map(|id| (id, Arc::new(Node::group(NodeId(id), Vec::new())))));
+        let places = places.into_iter().chain([(LAYER, ROOT)]).map(|(id, parent)| (id, (parent, "a".to_string())));
+        flat.place(&places.collect());
+        flat
+    }
+
+    /// Going up from each object afresh takes hours for this many.
+    const MANY: u64 = 200_000;
+
+    #[test]
+    fn many_objects_under_a_long_chain_of_deleted_groups_go_where_the_chain_was() {
+        let (chain, objects) = (10..10 + MANY, 1_000_000..1_000_000 + MANY);
+        let end = chain.end - 1;
+        let places = chain.map(|id| (id, if id == 10 { LAYER } else { id - 1 })).chain(objects.clone().map(|id| (id, end)));
+        let flat = placed(objects.clone(), places);
+        assert_eq!(flat.list(LAYER), objects.collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn deleted_groups_in_a_loop_leave_their_objects_to_the_bottom_layer() {
+        let flat = placed([50, 51], [(10, 11), (11, 10), (12, 10), (50, 12), (51, 11)]);
+        assert_eq!(flat.list(LAYER), [50, 51]);
+    }
+
+    #[test]
+    fn a_loop_with_a_long_tail_hangs_from_its_lowest_id() {
+        let last = 10 + MANY;
+        // Each group is in the next one, and the last two are in each other.
+        let flat = placed(10..=last, (10..last).map(|id| (id, id + 1)).chain([(last, last - 1)]));
+        assert_eq!(flat.list(LAYER), [last - 1]);
+        assert_eq!(flat.list(last - 1), [last - 2, last]);
+        assert_eq!(flat.list(last), [0; 0]);
     }
 }
