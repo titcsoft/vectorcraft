@@ -24,7 +24,7 @@ use vectorcraft_text::{FontDb, decorations, layout};
 
 use super::fileio::pdf::pdf_error;
 use super::flatten::{FlattenOptions, FlattenerPreset, flatten_document_noting_undecoded, mask_drops_on};
-use super::menucmds::{MAX_PIXELS, unique_key};
+use super::menucmds::{MAX_PIXELS, add_made_image};
 use super::{EngineError, Result, bad};
 
 /// The flattener options of `set`'s preset (`None`: transparency prints live); an error naming
@@ -896,8 +896,7 @@ fn bitmap_document(cmd: &str, doc: &Document, set: &PrintSettings, rich_black: b
         if img.pixels.as_chunks::<4>().0.iter().all(|px| px[3] == 0) {
             continue;
         }
-        let key = unique_key(&out, "print-bitmap");
-        out.images.insert(key.clone(), ImageBlob::new("image/png", img.to_png().map_err(EngineError::Other)?));
+        let key = add_made_image(&mut out, "print-bitmap", ImageBlob::new("image/png", img.to_png().map_err(EngineError::Other)?));
         let xf = Affine::translate(area.origin().to_vec2()) * Affine::scale_non_uniform(1.0 / scale.0, 1.0 / scale.1);
         let image = ImageObject { key, width: img.width, height: img.height, xf, link: None, placement: Default::default(), pixels: None };
         images.push(Arc::new(Node::new(out.alloc_id(), NodeKind::Image(Box::new(image)))));

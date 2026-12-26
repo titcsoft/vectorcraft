@@ -282,9 +282,7 @@ fn flatten_images(d: &mut Document, images: &[(usize, NodeId)]) -> Result<()> {
         let flat = flattened(&src, at, id)?;
         d.remove(id)?;
         if let Some(flat) = flat {
-            let png = flat.png;
-            let key = super::super::menucmds::unique_key(d, "flattened");
-            d.images.insert(key.clone(), ImageBlob::new("image/png", png));
+            let key = super::super::menucmds::add_made_image(d, "flattened", ImageBlob::new("image/png", flat.png));
             let image =
                 ImageObject { key, width: flat.width, height: flat.height, xf: flat.xf, link: None, placement: Default::default(), pixels: None };
             let image = Node::new(d.alloc_id(), NodeKind::Image(Box::new(image)));

@@ -42,7 +42,7 @@ use vectorcraft_doc::{Appearance, ColorMode, Document, Effect, ImageBlob, ImageO
 use vectorcraft_render::effects;
 
 use super::edit::roots_of;
-use super::menucmds::{MAX_PIXELS, isolated_doc, unique_key};
+use super::menucmds::{MAX_PIXELS, add_made_image, isolated_doc};
 use super::pathops::{leaves, node_path, separate, shape_node, try_outline_strokes_with_retry};
 use super::{CommandSpec, EngineError, Result, Session, always, bad, bool_or, cmd, has_doc, str_param, targets, unique_name};
 

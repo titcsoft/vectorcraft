@@ -255,6 +255,24 @@ fn deliver(people: &mut [Person]) {
 }
 
 #[test]
+fn pictures_two_people_make_at_once_stay_apart() {
+    let mut p = room(3, |_| {});
+    for (who, size) in [(0, 10), (1, 20)] {
+        p[who].run("shape.rectangle", json!({"x": 50 * who, "y": 0, "width": size, "height": size}));
+        p[who].run("object.rasterize", json!({"ppi": 72}));
+    }
+    let made: Vec<_> = p[..2].iter().map(|p| p.d().images.iter().map(|(k, b)| (k.clone(), b.bytes.clone())).collect::<Vec<_>>()).collect();
+    assert!(made.iter().all(|m| m.len() == 1) && made[0][0].1 != made[1][0].1);
+    sync(&mut p);
+    deliver(&mut p);
+    for p in &p {
+        for (key, bytes) in made.iter().flatten() {
+            assert!(p.d().images.get(key).is_some_and(|b| b.bytes == *bytes), "{key}");
+        }
+    }
+}
+
+#[test]
 fn an_undo_leaves_the_picture_another_person_uses_too() {
     for how in ["duplicate", "place", "paste"] {
         let mut p = room(3, |_| {});

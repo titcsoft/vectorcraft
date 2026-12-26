@@ -16,8 +16,8 @@ use super::options::FlattenOptions;
 use super::underlap::{image_underlap, underlap};
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BTreeSet, BlendMode, Color, ColorMode, Document, EngineError, FillLayer, FillRule, ImageBlob,
-    ImageObject, Inks, Knockout, MAX_PIXELS, Node, NodeId, NodeKind, Paint, PathData, Rect, Result, Swatch, composite, effects, isolated_doc, leaves,
-    planes_cmyk, po, separate, shape_node, shapes, try_outline_strokes_with_retry, unique_key,
+    ImageObject, Inks, Knockout, MAX_PIXELS, Node, NodeId, NodeKind, Paint, PathData, Rect, Result, Swatch, add_made_image, composite, effects,
+    isolated_doc, leaves, planes_cmyk, po, separate, shape_node, shapes, try_outline_strokes_with_retry,
 };
 
 // ---------- plan ----------
@@ -3282,8 +3282,7 @@ fn kept_seen(_: &Node) {}
 
 /// An image of `r` (in a clip group when it is clipped).
 fn raster_node(d: &mut Document, r: Raster) -> Node {
-    let key = unique_key(d, "flattened");
-    d.images.insert(key.clone(), r.blob);
+    let key = add_made_image(d, "flattened", r.blob);
     let image = Node::new(
         d.alloc_id(),
         NodeKind::Image(Box::new(ImageObject {

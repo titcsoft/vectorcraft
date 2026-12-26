@@ -156,7 +156,7 @@ fn remove_background(s: &mut Session, p: &Value) -> Result<Value> {
         s.edit("Remove Background", |d, _| {
             for (id, out, xf) in changes {
                 let key = out.blob.content_key();
-                d.images.entry(key.clone()).or_insert(out.blob);
+                d.keep_image(&key, || out.blob);
                 if let Some(NodeKind::Image(im)) = d.node_mut(id).map(|n| &mut n.kind) {
                     im.key = key;
                     (im.width, im.height, im.xf) = (out.width, out.height, xf);
