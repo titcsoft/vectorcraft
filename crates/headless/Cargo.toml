@@ -13,7 +13,9 @@ vectorcraft-collab = { workspace = true }
 vectorcraft-doc = { workspace = true }
 vectorcraft-engine = { workspace = true }
 vectorcraft-format = { workspace = true }
-vectorcraft-text = { workspace = true }
+# With a font compiled in: `isolated` leaves no other, and an SVG export writes text as it lays it
+# out, so without a font it would leave all text out.
+vectorcraft-text = { workspace = true, features = ["bundled-fonts"] }
 serde_json = { workspace = true }
 
 [dev-dependencies]
