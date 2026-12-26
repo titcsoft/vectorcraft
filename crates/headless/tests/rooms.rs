@@ -25,6 +25,17 @@ fn an_svg_is_edited_in_a_room_and_comes_back_as_an_svg() {
     assert!(!again.snapshot.is_empty());
 }
 
+/// As a server writes it, which may not read a font file.
+#[test]
+fn an_svg_keeps_its_text() {
+    vectorcraft_headless::isolated();
+    let text = |x: u32, text: &str| format!(r#"<text x="{x}" y="80" font-family="Arial" font-size="12">{text}</text>"#);
+    let svg = SVG.replace("</svg>", &format!("{}{}</svg>", text(20, "Tiếng Việt"), text(90, "漢字")));
+    let room = import(svg.as_bytes(), &Limits::default()).expect("import");
+    let out = String::from_utf8(export(&room.snapshot, &room.media, &Limits::default()).expect("export")).expect("text");
+    assert!(out.contains("Tiếng Việt") && out.contains("漢字") && out.contains("Arial"), "{out}");
+}
+
 #[test]
 fn a_native_file_comes_back_native() {
     let mut s = Session::new();
