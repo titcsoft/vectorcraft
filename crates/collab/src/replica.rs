@@ -509,8 +509,11 @@ mod tests {
     use super::*;
     use vectorcraft_doc::ImageBlob;
 
+    /// Pictures on their way: hash and bytes.
+    type Sent = Vec<(String, Arc<Vec<u8>>)>;
+
     /// Someone who joined a room with one picture, "a", and has no bytes yet.
-    fn waiting() -> (Replica, Arc<Document>, Vec<(String, Arc<Vec<u8>>)>) {
+    fn waiting() -> (Replica, Arc<Document>, Sent) {
         let mut d = Document::new(10.0, 10.0);
         d.images.insert("a".into(), ImageBlob::new("image/png", vec![1, 2, 3]));
         let one = Link::new();
