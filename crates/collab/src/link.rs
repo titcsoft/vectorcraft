@@ -1,12 +1,14 @@
 //! The byte side of a replica, which a host can hold apart from the document.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use loro::event::{Diff, DiffEvent};
 use loro::{ContainerID, EventTriggerKind, ExportMode, LoroDoc, LoroValue, ValueOrContainer};
+
+use vectorcraft_doc::Document;
 
 use crate::media::Media;
 use crate::schema::{FORMAT_KEY, META, SCHEMA};
@@ -173,6 +175,11 @@ impl Link {
     /// room's media store and hand to [`Link::put_media`]. Until then those pictures show empty.
     pub fn missing_media(&self) -> Vec<String> {
         self.media().missing()
+    }
+
+    /// The same for the pictures of `d` named in `keys` alone.
+    pub fn missing_media_of(&self, d: &Document, keys: &HashSet<String>) -> Vec<String> {
+        self.media().missing_in(d.images.iter().filter(|(k, _)| keys.contains(*k)).map(|(_, b)| b))
     }
 
     /// Takes `bytes` as the bytes `sha256` names; the next apply gives them to what lacked them.

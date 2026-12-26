@@ -538,6 +538,14 @@ fn write_json(w: impl Write, v: &impl Serialize, pretty: bool) -> Result<(), For
     if pretty { serde_json::to_writer_pretty(w, v) } else { serde_json::to_writer(w, v) }.map_err(encode_err)
 }
 
+/// The names of the images a save of `doc` keeps: those its objects use.
+pub fn images_in_use(doc: &Document) -> Result<HashSet<String>, FormatError> {
+    let Body { d, v1, .. } = body(doc, &SaveOptions::for_doc(doc))?;
+    let mut scan = KeyScan::new(std::io::sink());
+    write_body(std::io::BufWriter::with_capacity(JSON_CHUNK, &mut scan), v1.as_ref(), &d, false)?;
+    Ok(scan.keys)
+}
+
 pub fn load(bytes: &[u8]) -> Result<Document, FormatError> {
     load_info(bytes).map(|(doc, _)| doc)
 }

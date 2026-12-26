@@ -241,6 +241,64 @@ fn a_picture_undone_and_redone_keeps_its_bytes_for_everyone() {
     assert!(pictures(p[1].d()).iter().all(|(_, len)| *len > 0));
 }
 
+/// Hands everything uploaded to everyone.
+fn deliver(people: &mut [Person]) {
+    let sent: Vec<_> = people.iter().flat_map(|p| p.link.take_media()).collect();
+    for p in people.iter() {
+        for hash in p.link.missing_media() {
+            if let Some((_, bytes)) = sent.iter().find(|(h, _)| *h == hash) {
+                assert!(p.link.put_media(&hash, bytes.as_ref().clone()));
+            }
+        }
+    }
+    sync(people);
+}
+
+#[test]
+fn an_undo_leaves_the_picture_another_person_uses_too() {
+    for how in ["duplicate", "place", "paste"] {
+        let mut p = room(3, |_| {});
+        place(&mut p[0]);
+        let id = p[0].s.active().expect("open").selection.objects[0].0;
+        sync(&mut p);
+        deliver(&mut p);
+        p[1].select(&[id]);
+        match how {
+            "duplicate" => drop(p[1].run("edit.duplicate", json!({}))),
+            "place" => place(&mut p[1]),
+            _ => {
+                p[1].run("edit.copy", json!({}));
+                p[1].run("edit.paste", json!({}));
+            }
+        }
+        sync(&mut p);
+        for step in ["edit.undo", "edit.redo", "edit.undo"] {
+            p[0].run(step, json!({}));
+            sync(&mut p);
+            for p in &p {
+                assert_eq!(p.has(id), step == "edit.redo", "{how}");
+                assert!(pictures(p.d()).iter().all(|(_, len)| *len > 0) && !p.d().images.is_empty(), "{how}: {step}");
+            }
+        }
+    }
+}
+
+#[test]
+fn placing_a_picture_again_brings_back_the_bytes_that_were_lost() {
+    let mut p = room(3, |_| {});
+    place(&mut p[0]);
+    sync(&mut p);
+    assert_eq!(p[0].link.take_media().len(), 1);
+    p.remove(0);
+    place(&mut p[0]);
+    sync(&mut p);
+    deliver(&mut p);
+    for p in &p {
+        assert!(p.link.missing_media().is_empty() && !p.d().images.is_empty());
+        assert!(pictures(p.d()).iter().all(|(_, len)| *len > 0));
+    }
+}
+
 #[test]
 fn a_font_the_file_carries_draws_its_type_for_the_one_who_joins() {
     use kurbo::Shape;

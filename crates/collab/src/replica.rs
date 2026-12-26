@@ -29,6 +29,9 @@ pub struct Replica {
     /// The last flush put objects of others elsewhere than `synced` has them. The next apply takes
     /// that in.
     behind: bool,
+    /// Pictures the last flush found gone from this person's document. The room keeps them, and the
+    /// next apply puts them back: someone else may have used one since.
+    dropped: BTreeSet<String>,
     /// The next id of this replica's lane that no flushed document has given out.
     next_id: u64,
 }
@@ -85,6 +88,10 @@ fn frame(d: &Document) -> Document {
     f.layers.clear();
     f.set_next_id(1);
     f
+}
+
+fn is_image(field: &str) -> bool {
+    field.strip_prefix(IMAGES).is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// Every shared part of the document but the tree.
@@ -205,7 +212,7 @@ impl Replica {
         }
         let new = flat(d)?;
         loro(link.doc().get_map(META).insert(SCHEMA_KEY, i64::from(SCHEMA)))?;
-        let r = Replica { link, synced: d.clone(), behind: false, next_id: 0 };
+        let r = Replica { link, synced: d.clone(), behind: false, dropped: BTreeSet::new(), next_id: 0 };
         r.write_tree(&Flat::default(), &new)?;
         let all = fields(&frame(d), &mut r.link.media())?;
         r.write_fields(&Fields::new(), &all)?;
@@ -217,7 +224,7 @@ impl Replica {
     pub fn join(link: Link) -> Result<(Replica, Arc<Document>), Error> {
         check_schema(&link)?;
         link.take_changed();
-        let mut r = Replica { link, synced: Arc::new(Document::new(1.0, 1.0)), behind: false, next_id: 0 };
+        let mut r = Replica { link, synced: Arc::new(Document::new(1.0, 1.0)), behind: false, dropped: BTreeSet::new(), next_id: 0 };
         let d = Arc::new(r.materialize()?);
         r.synced = d.clone();
         Ok((r, d))
@@ -269,6 +276,7 @@ impl Replica {
                 (fields(&old, &mut media)?, fields(&new, &mut media)?)
             };
             wrote |= self.write_fields(&old, &new)?;
+            self.dropped.extend(old.into_keys().filter(|k| is_image(k) && !new.contains_key(k)));
         }
         self.link.doc().commit();
         self.synced = d.clone();
@@ -279,7 +287,7 @@ impl Replica {
         let map = self.link.doc().get_map(FIELD);
         let mut wrote = false;
         for (k, v) in new.iter().filter(|(k, v)| old.get(*k) != Some(v)) {
-            if k.starts_with(IMAGES) {
+            if is_image(k) {
                 if old.get(k).is_some_and(|old| lost_its_bytes(old, v)) {
                     continue;
                 }
@@ -288,7 +296,7 @@ impl Replica {
             loro(map.insert(k, v.as_str()))?;
             wrote = true;
         }
-        for k in old.keys().filter(|k| !new.contains_key(*k)) {
+        for k in old.keys().filter(|k| !new.contains_key(*k) && !is_image(k)) {
             loro(map.delete(k))?;
             wrote = true;
         }
@@ -370,7 +378,10 @@ impl Replica {
     /// anything changed. A part this person changed and did not flush yet stays theirs, unless
     /// others changed that very part.
     pub fn apply<'a>(&mut self, d: &'a mut Arc<Document>, history: impl IntoIterator<Item = &'a mut Arc<Document>>) -> Result<bool, Error> {
-        let changed = self.link.take_changed();
+        let mut changed = self.link.take_changed();
+        if !self.dropped.is_empty() {
+            changed.entry(FIELD.to_string()).or_default().append(&mut self.dropped);
+        }
         let arrived = self.link.media().take_arrived();
         if !std::mem::take(&mut self.behind) && !arrived && changed.values().all(BTreeSet::is_empty) {
             return Ok(false);
@@ -491,4 +502,62 @@ pub fn difference(a: &Document, b: &Document) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vectorcraft_doc::ImageBlob;
+
+    /// Someone who joined a room with one picture, "a", and has no bytes yet.
+    fn waiting() -> (Replica, Arc<Document>, Vec<(String, Arc<Vec<u8>>)>) {
+        let mut d = Document::new(10.0, 10.0);
+        d.images.insert("a".into(), ImageBlob::new("image/png", vec![1, 2, 3]));
+        let one = Link::new();
+        Replica::seed(one.clone(), &Arc::new(d)).expect("seed");
+        let link = Link::new();
+        link.import(&one.snapshot().expect("snapshot")).expect("import");
+        let (r, d) = Replica::join(link).expect("join");
+        (r, d, one.take_media())
+    }
+
+    fn sync(r: &mut Replica, d: &mut Arc<Document>) {
+        r.flush(d).expect("flush");
+        r.apply(d, []).expect("apply");
+        assert_eq!(difference(d, &r.materialize().expect("read")), None);
+    }
+
+    #[test]
+    fn a_waiting_picture_copied_before_its_bytes_came_gets_them_too() {
+        let (mut r, mut d, media) = waiting();
+        let copy = d.images["a"].clone();
+        for (hash, bytes) in &media {
+            assert!(r.link.put_media(hash, bytes.as_ref().clone()));
+        }
+        sync(&mut r, &mut d);
+        Arc::make_mut(&mut d).images.insert("b".into(), copy);
+        sync(&mut r, &mut d);
+        assert!(d.images["b"].bytes.as_slice() == [1, 2, 3]);
+    }
+
+    #[test]
+    fn a_picture_emptied_or_gone_here_stays_in_the_room() {
+        let (mut r, mut d, _) = waiting();
+        Arc::make_mut(&mut d).images.insert("a".into(), ImageBlob::new("image/png", Vec::new()));
+        r.flush(&d).expect("flush");
+        assert_eq!(r.materialize().map(|d| r.link.missing_media_of(&d, &HashSet::from(["a".to_string()])).len()), Ok(1));
+        Arc::make_mut(&mut d).images.clear();
+        sync(&mut r, &mut d);
+        assert!(d.images.contains_key("a"));
+    }
+
+    #[test]
+    fn a_picture_whose_bytes_nobody_has_is_given_by_who_puts_it_in_again() {
+        let (mut r, mut d, media) = waiting();
+        assert!(r.link.take_media().is_empty());
+        Arc::make_mut(&mut d).images.insert("a".into(), ImageBlob::new("image/png", vec![1, 2, 3]));
+        sync(&mut r, &mut d);
+        assert_eq!(r.link.take_media(), media);
+        assert!(r.link.missing_media().is_empty());
+    }
 }

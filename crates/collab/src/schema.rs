@@ -13,7 +13,9 @@
 //! | `field` | every other part of the document by its name in the saved file, as JSON; an entry of `images` and `unknown` has one of its own (`images/<key>`) |
 //!
 //! The bytes of a picture are not in the document but in the room's media store. Its entry names
-//! them: `sha256` is their hash in hex, and `proxy` that of the preview a linked picture has.
+//! them: `sha256` is their hash in hex, and `proxy` that of the preview a linked picture has. Entries
+//! of `images` are only ever added: someone else can use a picture that an undo or a deletion takes
+//! out of one person's document. A save leaves out those that no object uses.
 //!
 //! An object exists while it has an entry in both `node` and `place`. A deleted object's place stays,
 //! so that what someone put into it at the same moment goes where it was. An entry that does not

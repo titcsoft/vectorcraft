@@ -69,6 +69,24 @@ fn pictures_go_to_the_media_store_and_come_back_whole() {
 }
 
 #[test]
+fn a_picture_that_is_lost_and_deleted_does_not_stop_the_export() {
+    let room = import(with_picture().as_bytes(), &Limits::default()).expect("import");
+    let link = Link::new();
+    link.import(&room.snapshot).expect("import");
+    let mut s = Session::new();
+    s.collab_join(link.clone(), "Room").expect("join");
+    let mut ids = Vec::new();
+    s.active().expect("open").doc.visit_images(|n, _| ids.push(n.id.0));
+    s.execute("select.set", &json!({"ids": ids})).expect("select");
+    s.execute("edit.clear", &json!({})).expect("delete");
+    s.collab_sync();
+    let snapshot = link.snapshot().expect("snapshot");
+    assert_eq!(media_refs(&snapshot), Ok(Vec::new()));
+    let out = String::from_utf8(export(&snapshot, &[], &Limits::default()).expect("export")).expect("text");
+    assert!(out.contains("0044cc") && !out.contains("<image"), "{out}");
+}
+
+#[test]
 fn a_room_without_pictures_names_no_media() {
     let room = import(SVG.as_bytes(), &Limits::default()).expect("import");
     assert!(room.media.is_empty());

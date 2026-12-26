@@ -249,7 +249,7 @@ impl Reader<'_> {
 
     fn image_node(&mut self, blob: ImageBlob, width: u32, height: u32, link: Option<LinkInfo>) -> Option<Node> {
         let key = blob.content_key();
-        self.doc.images.entry(key.clone()).or_insert(blob);
+        self.doc.keep_image(&key, || blob);
         let img = ImageObject { key, width, height, xf: Affine::IDENTITY, link, placement: Default::default(), pixels: None };
         Some(Node::new(self.id(), NodeKind::Image(Box::new(img))))
     }

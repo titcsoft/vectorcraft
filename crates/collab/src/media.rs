@@ -7,7 +7,7 @@
 //! While its bytes are missing a picture holds empty ones of its own, by whose address its hash is
 //! known: so it is written back under its hash wherever it is copied to.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Weak};
 
 use serde_json::{Map, Value};
@@ -73,6 +73,11 @@ impl Media {
         let hash = sha256_hex(bytes);
         self.learn(bytes, &hash);
         self.here.entry(hash.clone()).or_insert_with(|| bytes.clone());
+        if self.missing.remove(&hash).is_some() {
+            // This person has the file whose bytes nobody could give.
+            self.arrived = true;
+            self.offer(&hash);
+        }
         Some(hash)
     }
 
@@ -105,13 +110,17 @@ impl Media {
         blob.proxy = named(PROXY);
     }
 
+    fn offer(&mut self, hash: &str) {
+        if self.here.contains_key(hash) && self.shared.insert(hash.to_string()) {
+            self.outbox.push(hash.to_string());
+        }
+    }
+
     /// `entry` was written: what it names is for the room's media store.
     pub fn share(&mut self, entry: &str) {
         let Ok(Value::Object(entry)) = serde_json::from_str(entry) else { return };
         for hash in hashes(&entry) {
-            if self.here.contains_key(hash) && self.shared.insert(hash.to_string()) {
-                self.outbox.push(hash.to_string());
-            }
+            self.offer(hash);
         }
     }
 
@@ -122,6 +131,13 @@ impl Media {
 
     pub fn missing(&self) -> Vec<String> {
         self.missing.keys().cloned().collect()
+    }
+
+    /// The hashes `blobs` name whose bytes are missing.
+    pub fn missing_in<'a>(&self, blobs: impl Iterator<Item = &'a ImageBlob>) -> Vec<String> {
+        let bytes = blobs.flat_map(|b| std::iter::once(&b.bytes).chain(&b.proxy)).filter(|b| b.is_empty());
+        let hashes: BTreeSet<&String> = bytes.filter_map(|b| self.known(b)).filter(|h| self.missing.contains_key(*h)).collect();
+        hashes.into_iter().cloned().collect()
     }
 
     pub fn put(&mut self, hash: &str, bytes: Vec<u8>) -> bool {

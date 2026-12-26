@@ -5,7 +5,8 @@
 //! document that was written (the gate): a document the room would hold differently is refused.
 //!
 //! A room's document holds the hashes of its pictures, not their bytes: [`Imported::media`] are those of
-//! the file, and [`media_refs`] names those an [`export`] must be given.
+//! the file, and [`media_refs`] names those an [`export`] must be given: a picture that no object uses
+//! any more is not among them.
 //!
 //! [`export`] reads a room's snapshot as a person joining does. A room seeded from an SVG is
 //! written as an SVG, any other as a `.vectorcraft`, which keeps everything.
@@ -130,8 +131,21 @@ fn failed(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
+/// The hashes of the pictures the document uses that `link` has no bytes for.
+fn missing(s: &Session, doc: u64, link: &Link) -> Result<Vec<String>, Error> {
+    let d = s.documents().iter().find(|d| d.uid == doc).ok_or(Error::Panic)?;
+    let used = vectorcraft_format::images_in_use(&d.doc).map_err(|e| Error::Room(failed(e)))?;
+    Ok(link.missing_media_of(&d.doc, &used))
+}
+
 /// Opens a room as a person joining does. Every hash it refers to must be in `media`.
 fn join(snapshot: &[u8], media: &[(String, Arc<Vec<u8>>)]) -> Result<(Session, u64, Link), Error> {
+    let (s, doc, link) = enter(snapshot, media)?;
+    let missing = missing(&s, doc, &link)?;
+    if missing.is_empty() { Ok((s, doc, link)) } else { Err(Error::Missing(missing)) }
+}
+
+fn enter(snapshot: &[u8], media: &[(String, Arc<Vec<u8>>)]) -> Result<(Session, u64, Link), Error> {
     let link = Link::reader();
     link.import(snapshot).map_err(|e| Error::Room(failed(e)))?;
     for (hash, bytes) in media {
@@ -140,10 +154,6 @@ fn join(snapshot: &[u8], media: &[(String, Arc<Vec<u8>>)]) -> Result<(Session, u
     let mut s = Session::new();
     let i = s.collab_join(link.clone(), "Room").map_err(|e| Error::Room(failed(e)))?;
     let doc = s.documents().get(i).map(|d| d.uid).ok_or_else(|| Error::Room("the room did not open".into()))?;
-    let missing = link.missing_media();
-    if !missing.is_empty() {
-        return Err(Error::Missing(missing));
-    }
     Ok((s, doc, link))
 }
 
@@ -176,10 +186,8 @@ pub fn import(file: &[u8], limits: &Limits) -> Result<Imported, Error> {
 
 /// The hashes of the bytes a room refers to.
 pub fn media_refs(snapshot: &[u8]) -> Result<Vec<String>, Error> {
-    let link = Link::reader();
-    link.import(snapshot).map_err(|e| Error::Room(failed(e)))?;
-    Session::new().collab_join(link.clone(), "Room").map_err(|e| Error::Room(failed(e)))?;
-    Ok(link.missing_media())
+    let (s, doc, link) = enter(snapshot, &[])?;
+    missing(&s, doc, &link)
 }
 
 /// Reads a room's snapshot into a document. Every hash it refers to must be in `media`.
