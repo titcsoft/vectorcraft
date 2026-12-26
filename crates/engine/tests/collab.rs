@@ -74,6 +74,9 @@ fn sync(people: &mut [Person]) {
         assert_eq!(p.s.collab_stopped(p.doc), None);
         assert_eq!(p.s.collab_check(p.doc), None, "person {i} is in step with the room");
     }
+    if people.iter().any(|p| !p.link.missing_media().is_empty()) {
+        return;
+    }
     for p in people.iter().skip(1) {
         assert_eq!(vectorcraft_collab::difference(people[0].d(), p.d()), None);
     }
@@ -164,6 +167,114 @@ fn a_reader_cannot_edit_and_still_follows() {
     assert!(p[1].has(a));
     p[1].select(&[a]);
     assert!(p[1].s.collab_presence(doc, None).is_some_and(|here| here.selected == [NodeId(a)]));
+}
+
+/// A small PNG.
+fn png() -> Vec<u8> {
+    vectorcraft_trace::Raster::from_fn(8, 8, |x, y| if (x + y) % 2 == 0 { [200, 0, 0, 255] } else { [0, 0, 200, 255] }).encode_png()
+}
+
+fn place(p: &mut Person) {
+    p.run("file.place", json!({"name": "p.png", "dataBase64": vectorcraft_format::base64_encode(&png()), "link": false}));
+}
+
+fn pictures(d: &Document) -> Vec<(String, usize)> {
+    d.images.iter().map(|(k, b)| (k.clone(), b.bytes.len())).collect()
+}
+
+#[test]
+fn a_picture_one_places_reaches_the_other_through_the_media_store() {
+    let mut p = room(2, |_| {});
+    place(&mut p[0]);
+    let id = p[0].s.active().expect("open").selection.objects[0].0;
+    sync(&mut p);
+    let up = p[0].link.take_media();
+    assert_eq!(up.len(), 1);
+    assert!(p[0].link.take_media().is_empty(), "it is handed out once");
+    assert!(p[0].link.snapshot().expect("snapshot").len() < 20_000);
+    assert_eq!(p[1].link.missing_media(), [up[0].0.clone()]);
+    assert!(pictures(p[1].d()).iter().all(|(_, len)| *len == 0));
+
+    // Work on it before its bytes are here writes nothing over its hash.
+    p[1].select(&[id]);
+    p[1].run("object.move", json!({"dx": 5, "dy": 7}));
+    p[1].run("edit.copy", json!({}));
+    p[1].run("edit.paste", json!({}));
+    sync(&mut p);
+    assert!(p[1].link.take_media().is_empty());
+    assert!(pictures(p[0].d()).iter().all(|(_, len)| *len > 0), "the one who has it keeps it");
+
+    assert!(!p[1].link.put_media(&up[0].0, vec![1]));
+    assert!(p[1].link.put_media(&up[0].0, up[0].1.as_ref().clone()));
+    sync(&mut p);
+    assert!(p[1].link.missing_media().is_empty());
+    let whole = pictures(p[0].d());
+    assert_eq!(whole, pictures(p[1].d()));
+    for undo in ["edit.undo", "edit.undo", "edit.redo", "edit.redo"] {
+        p[1].run(undo, json!({}));
+        assert!(pictures(p[1].d()).iter().all(|(_, len)| *len > 0), "{undo} brings no empty picture back");
+        sync(&mut p);
+    }
+    assert_eq!(pictures(p[0].d()), whole);
+    p[1].select(&[id]);
+    p[1].run("edit.copy", json!({}));
+    p[1].run("edit.paste", json!({}));
+    sync(&mut p);
+    assert_eq!(pictures(p[0].d()), pictures(p[1].d()));
+}
+
+#[test]
+fn a_picture_undone_and_redone_keeps_its_bytes_for_everyone() {
+    let mut p = room(2, |_| {});
+    place(&mut p[0]);
+    sync(&mut p);
+    for (hash, bytes) in p[0].link.take_media() {
+        assert!(p[1].link.put_media(&hash, bytes.as_ref().clone()));
+    }
+    p[0].run("edit.undo", json!({}));
+    sync(&mut p);
+    p[0].run("edit.redo", json!({}));
+    sync(&mut p);
+    assert!(p[0].link.take_media().is_empty(), "the store has it already");
+    assert!(p[1].link.missing_media().is_empty());
+    assert!(!pictures(p[1].d()).is_empty());
+    assert!(pictures(p[1].d()).iter().all(|(_, len)| *len > 0));
+}
+
+#[test]
+fn a_font_the_file_carries_draws_its_type_for_the_one_who_joins() {
+    use kurbo::Shape;
+    use vectorcraft_doc::{CharStyle, FILE_FONT_MIME, FileFont, FileFonts, ImageBlob, Node, NodeKind, TextObject};
+    use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, build_file_font};
+    let named = CharStyle { font_family: "Room Boxes".into(), font_style: "Regular".into(), ..Default::default() };
+    let mut doc = Document::new(100.0, 100.0);
+    let outline = kurbo::Rect::new(50.0, 0.0, 450.0, 700.0).to_path(0.1);
+    let glyphs = ['H', 'i'].map(|ch| FileGlyph { ch, outline: outline.clone(), advance: 500.0 });
+    let info = FileFontInfo { family: "Room Boxes".into(), style: "Regular".into(), postscript: "RoomBoxes".into(), ..Default::default() };
+    let blob = ImageBlob::new(FILE_FONT_MIME, build_file_font(&info, &glyphs).expect("a font"));
+    let key = blob.content_key();
+    doc.images.insert(key.clone(), blob);
+    let mut text = TextObject::point(kurbo::Point::new(10.0, 50.0), "Hi", named);
+    text.file_fonts = Some(Box::new(FileFonts::new(vec![FileFont { family: "Room Boxes".into(), style: "Regular".into(), key }], "Hi")));
+    let id = doc.alloc_id();
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, Node::new(id, NodeKind::Text(Box::new(text)))).expect("insert");
+    let _ = FontDb::global().bind_document_file_fonts(&mut doc);
+
+    let mut p = room(2, |s| {
+        let i = s.add_document(doc, None);
+        assert_eq!(s.active().map(|d| d.uid), Some(s.documents()[i].uid));
+    });
+    let drawn = |p: &Person| {
+        let NodeKind::Text(t) = &p.d().node(id).expect("the type").kind else { panic!("type") };
+        FontDb::global().file_faces(t).iter().any(Option::is_some)
+    };
+    assert!(drawn(&p[0]) && !drawn(&p[1]));
+    for (hash, bytes) in p[0].link.take_media() {
+        assert!(p[1].link.put_media(&hash, bytes.as_ref().clone()));
+    }
+    sync(&mut p);
+    assert!(drawn(&p[1]));
 }
 
 /// A small generator: the same steps for the same seed, with no dependency.

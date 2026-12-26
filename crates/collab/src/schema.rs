@@ -12,6 +12,9 @@
 //! | `place` | object id → `<parent id> <place>` ([`crate::order`]); the parent of a top-level layer is `0` |
 //! | `field` | every other part of the document by its name in the saved file, as JSON; an entry of `images` and `unknown` has one of its own (`images/<key>`) |
 //!
+//! The bytes of a picture are not in the document but in the room's media store. Its entry names
+//! them: `sha256` is their hash in hex, and `proxy` that of the preview a linked picture has.
+//!
 //! An object exists while it has an entry in both `node` and `place`. A deleted object's place stays,
 //! so that what someone put into it at the same moment goes where it was. An entry that does not
 //! read is passed over.
@@ -20,7 +23,7 @@
 //! once never use one id for two objects.
 
 /// The CRDT schema version. A room written with another number is not opened.
-pub const SCHEMA: u32 = 1;
+pub const SCHEMA: u32 = 2;
 
 pub(crate) const META: &str = "meta";
 pub(crate) const SCHEMA_KEY: &str = "schema";
@@ -37,7 +40,8 @@ pub(crate) const OWN_FIELDS: [&str; 5] = ["last_view", "layers_open", "transpare
 /// Entries of `unknown` each person keeps: the current brush and symbol.
 pub(crate) const OWN_UNKNOWN: [&str; 2] = ["currentBrush", "currentSymbol"];
 /// Fields that are maps, written an entry at a time.
-pub(crate) const MAPS: [&str; 2] = ["images", "unknown"];
+pub(crate) const MAPS: [&str; 2] = [IMAGES, "unknown"];
+pub(crate) const IMAGES: &str = "images";
 
 /// Fields a document does not read without.
 pub(crate) const REQUIRED: [&str; 2] = ["version", "artboards"];

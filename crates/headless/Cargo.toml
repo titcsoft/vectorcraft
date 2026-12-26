@@ -15,3 +15,6 @@ vectorcraft-engine = { workspace = true }
 vectorcraft-format = { workspace = true }
 vectorcraft-text = { workspace = true }
 serde_json = { workspace = true }
+
+[dev-dependencies]
+vectorcraft-trace = { workspace = true }

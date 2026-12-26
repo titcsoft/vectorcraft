@@ -64,6 +64,14 @@ impl Session {
         Ok(())
     }
 
+    /// What a room made from the active document lacks.
+    pub fn collab_left_out(&self) -> Vec<String> {
+        let Some(st) = self.active() else { return Vec::new() };
+        let profiles = &st.doc.color_profiles;
+        let own = profiles.rgb.iter().chain(&profiles.cmyk).filter(|name| vectorcraft_color::cms::profile_is_document_scoped(name));
+        own.map(|name| format!("the colour profile {name} the file embeds; the shared document only names it")).collect()
+    }
+
     /// Opens the document `link` holds and co-edits it. Returns its index in
     /// [`Session::documents`].
     pub fn collab_join(&mut self, link: Link, title: &str) -> Result<usize> {
@@ -161,6 +169,10 @@ impl Session {
         let group = st.undo_group.iter_mut().filter_map(|g| g.first.as_mut());
         let baseline = st.interaction.iter_mut().map(|i| &mut i.doc);
         if room.replica.apply(&mut st.doc, steps.chain(group).chain(baseline))? {
+            if st.doc.images.values().any(|b| b.mime == vectorcraft_doc::FILE_FONT_MIME) {
+                // Type someone changed, and any whose font arrived now, is not bound to it yet.
+                let _ = vectorcraft_text::FontDb::global().bind_document_file_fonts(Arc::make_mut(&mut st.doc));
+            }
             room.replica.own_ids(&mut st.doc);
             st.history.rebind_bookmarks(was, &st.doc);
             st.selection.prune(&st.doc);

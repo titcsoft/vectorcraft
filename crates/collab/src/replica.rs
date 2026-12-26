@@ -8,8 +8,9 @@ use serde_json::{Map, Value};
 use vectorcraft_doc::{Document, Node};
 
 use crate::link::{Error, Link};
+use crate::media::{Media, lost_its_bytes};
 use crate::order;
-use crate::schema::{FIELD, MAPS, META, NODE, NOT_FIELDS, OWN_FIELDS, OWN_UNKNOWN, PLACE, REQUIRED, SCHEMA, SCHEMA_KEY, in_lane, lane};
+use crate::schema::{FIELD, IMAGES, MAPS, META, NODE, NOT_FIELDS, OWN_FIELDS, OWN_UNKNOWN, PLACE, REQUIRED, SCHEMA, SCHEMA_KEY, in_lane, lane};
 use crate::tree::{Flat, ROOT, bare, rebase};
 
 type Fields = BTreeMap<String, String>;
@@ -87,7 +88,7 @@ fn frame(d: &Document) -> Document {
 }
 
 /// Every shared part of the document but the tree.
-fn fields(frame: &Document) -> Result<Fields, Error> {
+fn fields(frame: &Document, media: &mut Media) -> Result<Fields, Error> {
     let Value::Object(all) = loro(serde_json::to_value(frame))? else { return Ok(Fields::new()) };
     let mut out = Fields::new();
     for (k, v) in all {
@@ -96,7 +97,10 @@ fn fields(frame: &Document) -> Result<Fields, Error> {
         }
         match v {
             Value::Object(entries) if MAPS.contains(&k.as_str()) => {
-                for (e, v) in entries.into_iter().filter(|(e, _)| !OWN_UNKNOWN.contains(&e.as_str())) {
+                for (e, mut v) in entries.into_iter().filter(|(e, _)| !OWN_UNKNOWN.contains(&e.as_str())) {
+                    if let (true, Some(entry), Some(blob)) = (k == IMAGES, v.as_object_mut(), frame.images.get(&e)) {
+                        media.name(entry, blob);
+                    }
                     out.insert(format!("{k}/{e}"), v.to_string());
                 }
             }
@@ -109,7 +113,18 @@ fn fields(frame: &Document) -> Result<Fields, Error> {
 }
 
 /// A document of these fields, with no objects, and with what each person keeps from `own`.
-fn from_fields(fields: &Fields, own: Option<&Document>, next_id: u64) -> Result<Document, Error> {
+fn from_fields(fields: &Fields, own: Option<&Document>, next_id: u64, media: &mut Media) -> Result<Document, Error> {
+    let mut d = without_bytes(fields, own, next_id)?;
+    for (key, blob) in &mut d.images {
+        if let Some(entry) = fields.get(&format!("{IMAGES}/{key}")) {
+            media.give(blob, &loro(serde_json::from_str(entry))?);
+        }
+    }
+    Ok(d)
+}
+
+/// The same with no bytes in its pictures.
+fn without_bytes(fields: &Fields, own: Option<&Document>, next_id: u64) -> Result<Document, Error> {
     let mut all = Map::new();
     let mut parts: BTreeMap<&str, Map<String, Value>> = BTreeMap::new();
     if let Some(Value::Object(mine)) = own.map(|d| loro(serde_json::to_value(frame(d)))).transpose()? {
@@ -153,12 +168,12 @@ fn from_fields(fields: &Fields, own: Option<&Document>, next_id: u64) -> Result<
 /// The fields that read. One that does not (written by a newer build, or damaged) is left out as if
 /// nobody had set it, so that it never keeps people out of the room.
 fn readable(mut fields: Fields) -> Fields {
-    if from_fields(&fields, None, 1).is_ok() {
+    if without_bytes(&fields, None, 1).is_ok() {
         return fields;
     }
     fields.retain(|k, v| {
         let one = Fields::from([(k.clone(), std::mem::take(v))]);
-        let reads = from_fields(&one, None, 1);
+        let reads = without_bytes(&one, None, 1);
         if let Err(e) = &reads {
             log::warn!("co-editing passes over {k}: {e}");
         }
@@ -192,7 +207,8 @@ impl Replica {
         loro(link.doc().get_map(META).insert(SCHEMA_KEY, i64::from(SCHEMA)))?;
         let r = Replica { link, synced: d.clone(), behind: false, next_id: 0 };
         r.write_tree(&Flat::default(), &new)?;
-        r.write_fields(&Fields::new(), &fields(&frame(d))?)?;
+        let all = fields(&frame(d), &mut r.link.media())?;
+        r.write_fields(&Fields::new(), &all)?;
         r.link.doc().commit();
         Ok(r)
     }
@@ -247,7 +263,12 @@ impl Replica {
         }
         let (old, new) = (frame(&self.synced), frame(d));
         if old != new {
-            wrote |= self.write_fields(&fields(&old)?, &fields(&new)?)?;
+            let (old, new) = {
+                let mut media = self.link.media();
+                media.look(d);
+                (fields(&old, &mut media)?, fields(&new, &mut media)?)
+            };
+            wrote |= self.write_fields(&old, &new)?;
         }
         self.link.doc().commit();
         self.synced = d.clone();
@@ -258,6 +279,12 @@ impl Replica {
         let map = self.link.doc().get_map(FIELD);
         let mut wrote = false;
         for (k, v) in new.iter().filter(|(k, v)| old.get(*k) != Some(v)) {
+            if k.starts_with(IMAGES) {
+                if old.get(k).is_some_and(|old| lost_its_bytes(old, v)) {
+                    continue;
+                }
+                self.link.media().share(v);
+            }
             loro(map.insert(k, v.as_str()))?;
             wrote = true;
         }
@@ -344,7 +371,8 @@ impl Replica {
     /// others changed that very part.
     pub fn apply<'a>(&mut self, d: &'a mut Arc<Document>, history: impl IntoIterator<Item = &'a mut Arc<Document>>) -> Result<bool, Error> {
         let changed = self.link.take_changed();
-        if !std::mem::take(&mut self.behind) && changed.values().all(BTreeSet::is_empty) {
+        let arrived = self.link.media().take_arrived();
+        if !std::mem::take(&mut self.behind) && !arrived && changed.values().all(BTreeSet::is_empty) {
             return Ok(false);
         }
         check_schema(&self.link)?;
@@ -355,7 +383,14 @@ impl Replica {
         let was = flat(&old)?;
         let tree = self.read_tree(&was, delta.nodes);
         let shared = self.shared_fields();
-        let mut new = if delta.fields.is_empty() { old.as_ref().clone() } else { from_fields(&shared, Some(&old), old.peek_next_id())? };
+        let mut new = if delta.fields.is_empty() {
+            old.as_ref().clone()
+        } else {
+            from_fields(&shared, Some(&old), old.peek_next_id(), &mut self.link.media())?
+        };
+        if arrived {
+            self.link.media().fill(&mut new);
+        }
         new.layers = tree.build(ROOT);
         let first = lane(self.link.peer());
         free_ids(&mut new, first);
@@ -387,8 +422,11 @@ impl Replica {
                     now.set_next_id(h.peek_next_id());
                     now
                 }
-                Some(_) => rebase_fields(h, delta.fields, &shared)?,
+                Some(_) => rebase_fields(h, delta.fields, &shared, &mut self.link.media())?,
             };
+            if arrived {
+                self.link.media().fill(&mut now);
+            }
             now.layers = if nodes.is_empty() && places.is_empty() { h.layers.clone() } else { rebase(&h.layers, &nodes, &places, &tree, &index) };
             // An object of this person's that someone else changed is now in the steps from before
             // it was drawn: going back to one must not give its id out again. The step's own
@@ -407,27 +445,28 @@ impl Replica {
     pub fn materialize(&self) -> Result<Document, Error> {
         check_schema(&self.link)?;
         let shared = self.shared_fields();
-        let mut d = from_fields(&shared, None, lane(self.link.peer()))?;
+        let mut d = from_fields(&shared, None, lane(self.link.peer()), &mut self.link.media())?;
         d.layers = self.read_tree(&Flat::default(), &BTreeSet::new()).build(ROOT);
         Ok(d)
     }
 }
 
 /// `d` with the `changed` fields as the shared document has them, and no objects.
-fn rebase_fields(d: &Document, changed: &BTreeSet<String>, shared: &Fields) -> Result<Document, Error> {
-    let mut mine = fields(&frame(d))?;
+fn rebase_fields(d: &Document, changed: &BTreeSet<String>, shared: &Fields, media: &mut Media) -> Result<Document, Error> {
+    let mut mine = fields(&frame(d), media)?;
     for k in changed {
         match shared.get(k) {
             Some(v) => mine.insert(k.clone(), v.clone()),
             None => mine.remove(k),
         };
     }
-    from_fields(&mine, Some(d), d.peek_next_id())
+    from_fields(&mine, Some(d), d.peek_next_id(), media)
 }
 
 /// Where two documents first differ in what a room holds; `None` when they hold the same.
 pub fn difference(a: &Document, b: &Document) -> Option<String> {
-    let (x, y) = match (fields(&frame(a)), fields(&frame(b))) {
+    let mut media = Media::default();
+    let (x, y) = match (fields(&frame(a), &mut media), fields(&frame(b), &mut media)) {
         (Ok(x), Ok(y)) => (x, y),
         (Err(e), _) | (_, Err(e)) => return Some(e.to_string()),
     };

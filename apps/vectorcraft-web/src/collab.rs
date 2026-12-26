@@ -15,9 +15,16 @@
 //! | `vectorcraft:collab-peer` | `peer`, `name`, `color`, `bytes` | another person's presence; empty `bytes` clears it |
 //! | `vectorcraft:collab-read-only` | `on` | read permission, a schema mismatch or a closed room |
 //!
-//! A room's document holds its pictures itself, so VectorCraft asks the page for no media.
+//! | `vectorcraft:collab-media-take` | | `items`, `{sha256, bytes}` for each picture to upload |
+//! | `vectorcraft:collab-media-missing` | | `hashes`, the bytes the room names that this page lacks |
+//! | `vectorcraft:collab-media-put` | `sha256`, `bytes` | those bytes, refused when they don't hash to `sha256` |
+//!
+//! Pictures, and the fonts and placed files a document keeps, never travel in it, only their
+//! SHA-256 (the binding's `attachMedia`: the page uploads and downloads them through the room's
+//! media API).
 //!
 //! VectorCraft dispatches `vectorcraft:collab-local` when `take` would return something,
+//! `vectorcraft:collab-media` when there are such bytes to upload or to download,
 //! `vectorcraft:collab-presence-change` when this person moved, and `vectorcraft:collab-stopped`
 //! (`detail.reason`) when the room could not be started or opened, or co-editing stopped (an
 //! update it could not take, or another schema). Seeding, opening and
@@ -45,7 +52,7 @@ const ROOM_TITLE: &str = "Shared document";
 
 type Handler = fn(&mut State, &JsValue) -> Result<(), String>;
 
-const REQUESTS: [(&str, Handler); 9] = [
+const REQUESTS: [(&str, Handler); 12] = [
     ("vectorcraft:collab-schema", schema),
     ("vectorcraft:collab-version", version),
     ("vectorcraft:collab-seed", seed),
@@ -55,11 +62,17 @@ const REQUESTS: [(&str, Handler); 9] = [
     ("vectorcraft:collab-presence", presence),
     ("vectorcraft:collab-peer", peer),
     ("vectorcraft:collab-read-only", read_only),
+    ("vectorcraft:collab-media-take", media_take),
+    ("vectorcraft:collab-media-missing", media_missing),
+    ("vectorcraft:collab-media-put", media_put),
 ];
 
 const LOCAL: &str = "vectorcraft:collab-local";
 const PRESENCE_CHANGE: &str = "vectorcraft:collab-presence-change";
 const STOPPED: &str = "vectorcraft:collab-stopped";
+const MEDIA: &str = "vectorcraft:collab-media";
+
+const MAX_MEDIA_BYTES: usize = 64 << 20;
 
 #[derive(Default)]
 struct State {
@@ -72,6 +85,8 @@ struct State {
     peers: BTreeMap<u64, Peer>,
     told_local: bool,
     told_stopped: bool,
+    uploads: Vec<(String, std::sync::Arc<Vec<u8>>)>,
+    missing: Vec<String>,
 }
 
 enum Open {
@@ -174,6 +189,15 @@ impl State {
             self.told_local = true;
             tell.push((LOCAL, JsValue::NULL));
         }
+        if let Some(link) = &self.link {
+            let taken = link.take_media();
+            let missing = link.missing_media();
+            if !taken.is_empty() || (missing != self.missing && !missing.is_empty()) {
+                tell.push((MEDIA, JsValue::NULL));
+            }
+            self.uploads.extend(taken);
+            self.missing = missing;
+        }
         let at = app.hover_doc.map(|p| [p.x, p.y]);
         let here = app.session.collab_presence(doc, at).map(|p| p.to_bytes()).unwrap_or_default();
         if here != self.presence {
@@ -246,6 +270,32 @@ fn peer(s: &mut State, detail: &JsValue) -> Result<(), String> {
 
 fn read_only(s: &mut State, detail: &JsValue) -> Result<(), String> {
     s.read_only = get(detail, "on").as_bool().ok_or("detail.on is not true or false")?;
+    Ok(())
+}
+
+fn media_take(s: &mut State, detail: &JsValue) -> Result<(), String> {
+    let items = js_sys::Array::new();
+    for (hash, bytes) in std::mem::take(&mut s.uploads) {
+        let item = js_sys::Object::new();
+        put(&item, "sha256", &JsValue::from_str(&hash))?;
+        put(&item, "bytes", &js_sys::Uint8Array::from(bytes.as_slice()))?;
+        items.push(&item);
+    }
+    put(detail, "items", &items)
+}
+
+fn media_missing(s: &mut State, detail: &JsValue) -> Result<(), String> {
+    let hashes: js_sys::Array = s.missing.iter().map(|h| JsValue::from_str(h)).collect();
+    put(detail, "hashes", &hashes)
+}
+
+fn media_put(s: &mut State, detail: &JsValue) -> Result<(), String> {
+    let hash = get(detail, "sha256").as_string().ok_or("detail.sha256 is not a string")?;
+    let bytes = bytes(detail, MAX_MEDIA_BYTES)?;
+    let link = s.link.as_ref().ok_or("VectorCraft is not in a room")?;
+    if !link.put_media(&hash, bytes) {
+        return Err(format!("the bytes don't hash to {hash}"));
+    }
     Ok(())
 }
 
