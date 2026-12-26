@@ -1,4 +1,5 @@
 //! Two and more people in one room: sessions that exchange only the bytes a server relays.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, NodeId};
@@ -72,6 +73,9 @@ fn sync(people: &mut [Person]) {
         p.s.collab_sync();
         assert_eq!(p.s.collab_stopped(p.doc), None);
         assert_eq!(p.s.collab_check(p.doc), None, "person {i} is in step with the room");
+    }
+    if people.iter().any(|p| !p.link.missing_media().is_empty()) {
+        return;
     }
     for p in people.iter().skip(1) {
         assert_eq!(vectorcraft_collab::difference(people[0].d(), p.d()), None);
@@ -165,6 +169,190 @@ fn a_reader_cannot_edit_and_still_follows() {
     assert!(p[1].s.collab_presence(doc, None).is_some_and(|here| here.selected == [NodeId(a)]));
 }
 
+/// A small PNG.
+fn png() -> Vec<u8> {
+    vectorcraft_trace::Raster::from_fn(8, 8, |x, y| if (x + y) % 2 == 0 { [200, 0, 0, 255] } else { [0, 0, 200, 255] }).encode_png()
+}
+
+fn place(p: &mut Person) {
+    p.run("file.place", json!({"name": "p.png", "dataBase64": vectorcraft_format::base64_encode(&png()), "link": false}));
+}
+
+fn pictures(d: &Document) -> Vec<(String, usize)> {
+    d.images.iter().map(|(k, b)| (k.clone(), b.bytes.len())).collect()
+}
+
+#[test]
+fn a_picture_one_places_reaches_the_other_through_the_media_store() {
+    let mut p = room(2, |_| {});
+    place(&mut p[0]);
+    let id = p[0].s.active().expect("open").selection.objects[0].0;
+    sync(&mut p);
+    let up = p[0].link.take_media();
+    assert_eq!(up.len(), 1);
+    assert!(p[0].link.take_media().is_empty(), "it is handed out once");
+    assert!(p[0].link.snapshot().expect("snapshot").len() < 20_000);
+    assert_eq!(p[1].link.missing_media(), [up[0].0.clone()]);
+    assert!(pictures(p[1].d()).iter().all(|(_, len)| *len == 0));
+
+    // Work on it before its bytes are here writes nothing over its hash.
+    p[1].select(&[id]);
+    p[1].run("object.move", json!({"dx": 5, "dy": 7}));
+    p[1].run("edit.copy", json!({}));
+    p[1].run("edit.paste", json!({}));
+    sync(&mut p);
+    assert!(p[1].link.take_media().is_empty());
+    assert!(pictures(p[0].d()).iter().all(|(_, len)| *len > 0), "the one who has it keeps it");
+
+    assert!(!p[1].link.put_media(&up[0].0, vec![1]));
+    assert!(p[1].link.put_media(&up[0].0, up[0].1.as_ref().clone()));
+    sync(&mut p);
+    assert!(p[1].link.missing_media().is_empty());
+    let whole = pictures(p[0].d());
+    assert_eq!(whole, pictures(p[1].d()));
+    for undo in ["edit.undo", "edit.undo", "edit.redo", "edit.redo"] {
+        p[1].run(undo, json!({}));
+        assert!(pictures(p[1].d()).iter().all(|(_, len)| *len > 0), "{undo} brings no empty picture back");
+        sync(&mut p);
+    }
+    assert_eq!(pictures(p[0].d()), whole);
+    p[1].select(&[id]);
+    p[1].run("edit.copy", json!({}));
+    p[1].run("edit.paste", json!({}));
+    sync(&mut p);
+    assert_eq!(pictures(p[0].d()), pictures(p[1].d()));
+}
+
+#[test]
+fn a_picture_undone_and_redone_keeps_its_bytes_for_everyone() {
+    let mut p = room(2, |_| {});
+    place(&mut p[0]);
+    sync(&mut p);
+    for (hash, bytes) in p[0].link.take_media() {
+        assert!(p[1].link.put_media(&hash, bytes.as_ref().clone()));
+    }
+    p[0].run("edit.undo", json!({}));
+    sync(&mut p);
+    p[0].run("edit.redo", json!({}));
+    sync(&mut p);
+    assert!(p[0].link.take_media().is_empty(), "the store has it already");
+    assert!(p[1].link.missing_media().is_empty());
+    assert!(!pictures(p[1].d()).is_empty());
+    assert!(pictures(p[1].d()).iter().all(|(_, len)| *len > 0));
+}
+
+/// Hands everything uploaded to everyone.
+fn deliver(people: &mut [Person]) {
+    let sent: Vec<_> = people.iter().flat_map(|p| p.link.take_media()).collect();
+    for p in people.iter() {
+        for hash in p.link.missing_media() {
+            if let Some((_, bytes)) = sent.iter().find(|(h, _)| *h == hash) {
+                assert!(p.link.put_media(&hash, bytes.as_ref().clone()));
+            }
+        }
+    }
+    sync(people);
+}
+
+#[test]
+fn pictures_two_people_make_at_once_stay_apart() {
+    let mut p = room(3, |_| {});
+    for (who, size) in [(0, 10), (1, 20)] {
+        p[who].run("shape.rectangle", json!({"x": 50 * who, "y": 0, "width": size, "height": size}));
+        p[who].run("object.rasterize", json!({"ppi": 72}));
+    }
+    let made: Vec<_> = p[..2].iter().map(|p| p.d().images.iter().map(|(k, b)| (k.clone(), b.bytes.clone())).collect::<Vec<_>>()).collect();
+    assert!(made.iter().all(|m| m.len() == 1) && made[0][0].1 != made[1][0].1);
+    sync(&mut p);
+    deliver(&mut p);
+    for p in &p {
+        for (key, bytes) in made.iter().flatten() {
+            assert!(p.d().images.get(key).is_some_and(|b| b.bytes == *bytes), "{key}");
+        }
+    }
+}
+
+#[test]
+fn an_undo_leaves_the_picture_another_person_uses_too() {
+    for how in ["duplicate", "place", "paste"] {
+        let mut p = room(3, |_| {});
+        place(&mut p[0]);
+        let id = p[0].s.active().expect("open").selection.objects[0].0;
+        sync(&mut p);
+        deliver(&mut p);
+        p[1].select(&[id]);
+        match how {
+            "duplicate" => drop(p[1].run("edit.duplicate", json!({}))),
+            "place" => place(&mut p[1]),
+            _ => {
+                p[1].run("edit.copy", json!({}));
+                p[1].run("edit.paste", json!({}));
+            }
+        }
+        sync(&mut p);
+        for step in ["edit.undo", "edit.redo", "edit.undo"] {
+            p[0].run(step, json!({}));
+            sync(&mut p);
+            for p in &p {
+                assert_eq!(p.has(id), step == "edit.redo", "{how}");
+                assert!(pictures(p.d()).iter().all(|(_, len)| *len > 0) && !p.d().images.is_empty(), "{how}: {step}");
+            }
+        }
+    }
+}
+
+#[test]
+fn placing_a_picture_again_brings_back_the_bytes_that_were_lost() {
+    let mut p = room(3, |_| {});
+    place(&mut p[0]);
+    sync(&mut p);
+    assert_eq!(p[0].link.take_media().len(), 1);
+    p.remove(0);
+    place(&mut p[0]);
+    sync(&mut p);
+    deliver(&mut p);
+    for p in &p {
+        assert!(p.link.missing_media().is_empty() && !p.d().images.is_empty());
+        assert!(pictures(p.d()).iter().all(|(_, len)| *len > 0));
+    }
+}
+
+#[test]
+fn a_font_the_file_carries_draws_its_type_for_the_one_who_joins() {
+    use kurbo::Shape;
+    use vectorcraft_doc::{CharStyle, FILE_FONT_MIME, FileFont, FileFonts, ImageBlob, Node, NodeKind, TextObject};
+    use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, build_file_font};
+    let named = CharStyle { font_family: "Room Boxes".into(), font_style: "Regular".into(), ..Default::default() };
+    let mut doc = Document::new(100.0, 100.0);
+    let outline = kurbo::Rect::new(50.0, 0.0, 450.0, 700.0).to_path(0.1);
+    let glyphs = ['H', 'i'].map(|ch| FileGlyph { ch, outline: outline.clone(), advance: 500.0 });
+    let info = FileFontInfo { family: "Room Boxes".into(), style: "Regular".into(), postscript: "RoomBoxes".into(), ..Default::default() };
+    let blob = ImageBlob::new(FILE_FONT_MIME, build_file_font(&info, &glyphs).expect("a font"));
+    let key = blob.content_key();
+    doc.images.insert(key.clone(), blob);
+    let mut text = TextObject::point(kurbo::Point::new(10.0, 50.0), "Hi", named);
+    text.file_fonts = Some(Box::new(FileFonts::new(vec![FileFont { family: "Room Boxes".into(), style: "Regular".into(), key }], "Hi")));
+    let id = doc.alloc_id();
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, Node::new(id, NodeKind::Text(Box::new(text)))).expect("insert");
+    let _ = FontDb::global().bind_document_file_fonts(&mut doc);
+
+    let mut p = room(2, |s| {
+        let i = s.add_document(doc, None);
+        assert_eq!(s.active().map(|d| d.uid), Some(s.documents()[i].uid));
+    });
+    let drawn = |p: &Person| {
+        let NodeKind::Text(t) = &p.d().node(id).expect("the type").kind else { panic!("type") };
+        FontDb::global().file_faces(t).iter().any(Option::is_some)
+    };
+    assert!(drawn(&p[0]) && !drawn(&p[1]));
+    for (hash, bytes) in p[0].link.take_media() {
+        assert!(p[1].link.put_media(&hash, bytes.as_ref().clone()));
+    }
+    sync(&mut p);
+    assert!(drawn(&p[1]));
+}
+
 /// A small generator: the same steps for the same seed, with no dependency.
 struct Rng(u64);
 
@@ -216,4 +404,264 @@ fn random_work_ends_the_same_for_everyone() {
         }
     }
     assert!(done > 1000, "only {done} steps did something");
+}
+
+/// The group that `id` is in.
+fn group_of(p: &Person, id: u64) -> u64 {
+    let mut group = 0;
+    p.d().visit_stored(|n, _| {
+        if n.children().is_some_and(|c| c.iter().any(|x| x.id.0 == id)) {
+            group = n.id.0;
+        }
+    });
+    group
+}
+
+/// Two people, and two objects in a group beside a third.
+fn grouped() -> (Vec<Person>, [u64; 3], u64) {
+    let mut p = room(2, |_| {});
+    let ids = [p[0].rect(10.0), p[0].rect(100.0), p[0].rect(200.0)];
+    sync(&mut p);
+    p[0].select(&ids[..2]);
+    p[0].run("object.group", json!({}));
+    sync(&mut p);
+    let group = group_of(&p[1], ids[0]);
+    (p, ids, group)
+}
+
+#[test]
+fn undoing_a_group_keeps_what_another_person_moved_into_it() {
+    let (mut p, ids, group) = grouped();
+    p[1].run("layer.move", json!({"ids": [ids[2]], "target": group, "place": "inside"}));
+    sync(&mut p);
+    assert_eq!(group_of(&p[0], ids[2]), group);
+    p[0].run("edit.undo", json!({}));
+    sync(&mut p);
+    assert!(p.iter().all(|p| ids.iter().all(|id| p.has(*id))));
+}
+
+#[test]
+fn ungrouping_keeps_what_another_person_moves_in_at_once() {
+    let (mut p, ids, group) = grouped();
+    p[0].select(&[group]);
+    p[0].run("object.ungroup", json!({}));
+    p[1].run("layer.move", json!({"ids": [ids[2]], "target": group, "place": "inside"}));
+    sync(&mut p);
+    assert!(p.iter().all(|p| ids.iter().all(|id| p.has(*id))));
+    // It is where the group was, and can be worked on.
+    p[1].select(&[ids[2]]);
+    p[1].run("object.move", json!({"dx": 5, "dy": 7}));
+    sync(&mut p);
+}
+
+#[test]
+fn a_group_that_comes_back_has_what_was_moved_into_it() {
+    let (mut p, ids, group) = grouped();
+    p[0].select(&[group]);
+    p[0].run("object.ungroup", json!({}));
+    p[1].run("layer.move", json!({"ids": [ids[2]], "target": group, "place": "inside"}));
+    sync(&mut p);
+    p[0].run("edit.undo", json!({}));
+    sync(&mut p);
+    assert!(p.iter().all(|p| group_of(p, ids[0]) == group && p.has(ids[2])));
+}
+
+/// Whether `id` is in `group`, or in a group in it.
+fn inside(p: &Person, id: u64, group: u64) -> bool {
+    let up = std::iter::successors(Some(id), |id| Some(group_of(p, *id)).filter(|up| *up != 0));
+    up.skip(1).any(|up| up == group)
+}
+
+#[test]
+fn bringing_a_group_back_shows_everyone_the_same_and_loses_nothing_after() {
+    for taken_apart in ["object.ungroup", "edit.clear"] {
+        let (mut p, ids, group) = grouped();
+        let more = [p[0].rect(10.0), p[0].rect(100.0)];
+        p[0].select(&more);
+        p[0].run("object.group", json!({}));
+        sync(&mut p);
+        let outer = group_of(&p[1], more[0]);
+        p[1].run("layer.move", json!({"ids": [group], "target": outer, "place": "inside"}));
+        p[1].run("layer.move", json!({"ids": [ids[2]], "target": group, "place": "inside"}));
+        p[0].select(&[group]);
+        p[0].run(taken_apart, json!({}));
+        sync(&mut p);
+        assert!(p.iter().all(|p| p.has(ids[2])), "{taken_apart}");
+        // The room puts the object into the group again, and so does the page that undid.
+        p[0].run("edit.undo", json!({}));
+        sync(&mut p);
+        let goes = inside(&p[0], ids[2], outer);
+        p[0].select(&[outer]);
+        p[0].run("edit.clear", json!({}));
+        sync(&mut p);
+        assert!(p.iter().all(|p| p.has(ids[2]) != goes), "{taken_apart}: only what was seen in the group goes with it");
+    }
+}
+
+#[test]
+fn what_is_drawn_after_undoing_a_group_takes_nothing_of_others_along() {
+    // In the frame after the undo, or in the same one.
+    for frames in [true, false] {
+        let mut p = room(2, |_| {});
+        let first = p[0].d().layers[0].id.0;
+        let second = p[0].run("layer.new", json!({}))["id"].as_u64().expect("an id");
+        p[0].run("layer.setCurrent", json!({"id": first}));
+        let [c, a, b] = [p[0].rect(10.0), p[0].rect(100.0), p[0].rect(200.0)];
+        sync(&mut p);
+        p[0].select(&[a, b]);
+        p[0].run("object.group", json!({}));
+        sync(&mut p);
+        let group = group_of(&p[1], a);
+        p[1].run("layer.move", json!({"ids": [c], "target": group, "place": "inside"}));
+        p[0].run("edit.undo", json!({}));
+        if frames {
+            sync(&mut p);
+        }
+        p[0].run("layer.setCurrent", json!({"id": second}));
+        let new = p[0].rect(300.0);
+        assert_ne!(new, group);
+        sync(&mut p);
+        assert_eq!((group_of(&p[0], c), group_of(&p[1], c)), (first, first));
+        p[0].run("layer.delete", json!({"ids": [second]}));
+        sync(&mut p);
+        assert!(p[0].has(c) && p[1].has(c));
+    }
+}
+
+#[test]
+fn moving_one_of_two_groups_out_of_a_loop_shows_everyone_the_same() {
+    let (mut p, _, one) = grouped();
+    let more = [p[0].rect(10.0), p[0].rect(100.0)];
+    p[0].select(&more);
+    p[0].run("object.group", json!({}));
+    p[0].run("layer.new", json!({}));
+    sync(&mut p);
+    let two = group_of(&p[1], more[0]);
+    let top = p[0].d().layers.last().expect("a layer").id.0;
+    p[0].run("layer.move", json!({"ids": [one], "target": two, "place": "inside"}));
+    p[1].run("layer.move", json!({"ids": [two], "target": one, "place": "inside"}));
+    sync(&mut p);
+    let inner = if inside(&p[0], one, two) { one } else { two };
+    p[0].run("layer.move", json!({"ids": [inner], "target": top, "place": "inside"}));
+    sync(&mut p);
+    assert!(p.iter().all(|p| p.has(one) && p.has(two)));
+}
+
+/// Sends everyone an entry of the room's document that no engine wrote; `None` deletes it.
+/// Returns what was there.
+fn intrude(people: &mut [Person], map: &str, key: &str, value: Option<&str>) -> Option<String> {
+    let link = Link::new();
+    link.import(&people[0].link.snapshot().expect("snapshot")).expect("import");
+    let entries = link.doc().get_map(map);
+    let was = entries.get(key).and_then(|v| v.into_value().ok()).and_then(|v| v.into_string().ok()).map(|s| s.to_string());
+    match value {
+        Some(value) => entries.insert(key, value).expect("writes"),
+        None => entries.delete(key).expect("deletes"),
+    }
+    link.doc().commit();
+    let update = link.take_local().expect("an update");
+    for p in people {
+        p.link.import(&update).expect("import");
+    }
+    was
+}
+
+#[test]
+fn an_entry_that_does_not_read_never_stops_the_room() {
+    let mut p = room(2, |_| {});
+    let a = p[0].rect(10.0);
+    sync(&mut p);
+    let layer = p[0].d().layers[0].id.0;
+    let (object, whole_layer) = (p[0].json(a).to_string(), serde_json::to_string(p[0].d().layers[0].as_ref()).expect("json"));
+    let (on_layer, looped) = (format!("{layer} 9"), "901 9");
+    let entries = [
+        ("field", "artboards", "{\"not\":1}"),
+        ("field", "version", "[]"),
+        ("field", "no such field", "{"),
+        // An object that says it is another, and ids no object may have.
+        ("node", "777", object.as_str()),
+        ("place", "777", on_layer.as_str()),
+        ("node", "0", whole_layer.as_str()),
+        ("place", "0", "0 9"),
+        ("node", "-1", object.as_str()),
+        ("node", "0901", object.as_str()),
+        ("node", "x", "{}"),
+        ("place", "x", "y"),
+        // A layer in itself, and one in an object that holds nothing.
+        ("place", "900", "900 9"),
+        ("place", "901", looped),
+    ];
+    for (map, key, value) in entries {
+        // What was there is put back after, so that each entry is tried alone.
+        let was = intrude(&mut p, map, key, Some(value));
+        sync(&mut p);
+        let b = p[0].rect(50.0);
+        sync(&mut p);
+        assert!(p[1].has(b), "{map} {key} = {value}");
+        let link = Link::new();
+        link.import(&p[1].link.snapshot().expect("snapshot")).expect("import");
+        Session::new().collab_join(link, "Room").unwrap_or_else(|e| panic!("{map} {key} = {value}: {e}"));
+        intrude(&mut p, map, key, was.as_deref());
+        sync(&mut p);
+    }
+    assert!(p.iter().all(|p| p.has(a)));
+}
+
+/// As [`random_work_ends_the_same_for_everyone`], with updates that come late and in part, and
+/// objects moved between groups that others take apart.
+#[test]
+fn random_work_with_late_updates_ends_the_same_for_everyone() {
+    let seeds = std::env::var("VECTORCRAFT_COLLAB_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(60u64);
+    let mut done = 0;
+    for seed in 1..=seeds {
+        let mut r = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let mut p = room(3, |_| {});
+        for i in 0..5 {
+            p[0].rect(f64::from(i) * 60.0);
+        }
+        sync(&mut p);
+        let mut inbox: Vec<Vec<Vec<u8>>> = vec![Vec::new(); 3];
+        for _ in 0..60 {
+            let who = r.below(3);
+            let mut ids = Vec::new();
+            p[who].d().visit_stored(|n, _| ids.push(n.id.0));
+            let (pick, other) = (ids[r.below(ids.len())], ids[r.below(ids.len())]);
+            let place = ["inside", "above", "below"][r.below(3)];
+            let (id, params) = match r.below(12) {
+                0 | 1 => ("shape.rectangle", json!({"x": r.below(300), "y": r.below(200), "width": 20, "height": 20})),
+                2 => ("object.move", json!({"dx": r.below(20), "dy": 3})),
+                3 | 4 => ("object.group", json!({})),
+                5 => ("object.ungroup", json!({})),
+                6 | 7 => ("layer.move", json!({"ids": [pick], "target": other, "place": place})),
+                8 => ("edit.clear", json!({})),
+                9 | 10 => ("edit.undo", json!({})),
+                _ => ("edit.redo", json!({})),
+            };
+            let _ = p[who].s.execute("select.set", &json!({"ids": [pick, other]}));
+            done += usize::from(p[who].s.execute(id, &params).is_ok());
+            if r.below(3) == 0 {
+                continue;
+            }
+            let take = r.below(4).min(inbox[who].len());
+            for b in inbox[who].drain(..take) {
+                p[who].link.import(&b).expect("import");
+            }
+            p[who].s.collab_sync();
+            assert_eq!(p[who].s.collab_stopped(p[who].doc), None, "seed {seed}");
+            assert_eq!(p[who].s.collab_check(p[who].doc), None, "seed {seed}: person {who} is in step with the room");
+            if let Some(b) = p[who].link.take_local() {
+                for (_, to) in inbox.iter_mut().enumerate().filter(|(i, _)| *i != who) {
+                    to.push(b.clone());
+                }
+            }
+        }
+        for (p, inbox) in p.iter_mut().zip(inbox) {
+            for b in inbox {
+                p.link.import(&b).expect("import");
+            }
+        }
+        sync(&mut p);
+        sync(&mut p);
+    }
+    assert!(done > 20 * usize::try_from(seeds).expect("a count"), "only {done} steps did something");
 }

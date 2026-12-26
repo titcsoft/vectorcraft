@@ -41,12 +41,20 @@ impl Document {
         let Some(blob) = im.pixels.take() else { return };
         let mut key = im.key.clone();
         let mut i = 1;
-        while self.images.get(&key).is_some_and(|b| b.bytes != blob.bytes) {
+        while self.images.get(&key).is_some_and(|b| !b.bytes.is_empty() && b.bytes != blob.bytes) {
             i += 1;
             key = format!("{}-{i}", im.key);
         }
-        self.images.entry(key.clone()).or_insert_with(|| (*blob).clone());
+        self.keep_image(&key, || (*blob).clone());
         im.key = key;
+    }
+
+    /// Keeps `blob` as the image `key`, unless its bytes are there already. A picture whose bytes a
+    /// co-editing room has not delivered yet has none.
+    pub fn keep_image(&mut self, key: &str, blob: impl FnOnce() -> ImageBlob) {
+        if self.images.get(key).is_none_or(|b| b.bytes.is_empty()) {
+            self.images.insert(key.to_string(), blob());
+        }
     }
 
     /// Saved selections as a file gives them, made safe to list and recall: at most

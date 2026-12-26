@@ -794,15 +794,12 @@ pub(crate) fn isolated_doc(doc: &vectorcraft_doc::Document, nodes: Vec<Node>) ->
     tmp
 }
 
-pub(crate) fn unique_key(d: &vectorcraft_doc::Document, stem: &str) -> String {
-    let mut i = d.images.len() + 1;
-    loop {
-        let k = format!("{stem}-{i}");
-        if !d.images.contains_key(&k) {
-            return k;
-        }
-        i += 1;
-    }
+/// Keeps `blob`, a picture a command made, in `d` and returns its key. The key comes from the bytes:
+/// two people in a room who each make one before they see the other's would count to the same number.
+pub(crate) fn add_made_image(d: &mut vectorcraft_doc::Document, stem: &str, blob: vectorcraft_doc::ImageBlob) -> String {
+    let key = format!("{stem}-{}", blob.content_key());
+    d.keep_image(&key, || blob);
+    key
 }
 
 /// `doc` rendered over `region` with `opts` in color model `color` (premultiplied RGBA).
@@ -906,8 +903,7 @@ impl Rasterized {
     /// outline when it has one.
     pub(crate) fn into_node(self, d: &mut vectorcraft_doc::Document) -> Node {
         let image = |d: &mut vectorcraft_doc::Document, blob: vectorcraft_doc::ImageBlob| {
-            let key = unique_key(d, "raster");
-            d.images.insert(key.clone(), blob);
+            let key = add_made_image(d, "raster", blob);
             let image =
                 ImageObject { key, width: self.width, height: self.height, xf: self.xf, link: None, placement: Default::default(), pixels: None };
             Node::new(d.alloc_id(), NodeKind::Image(Box::new(image)))
@@ -1673,8 +1669,7 @@ fn crop_image(s: &mut Session, p: &Value) -> Result<Value> {
         None => (png, w, h, Affine::translate(region.origin().to_vec2()) * Affine::scale(1.0 / scale)),
     };
     s.edit("Crop Image", |d, _| {
-        let key = unique_key(d, "crop");
-        d.images.insert(key.clone(), vectorcraft_doc::ImageBlob::new("image/png", png));
+        let key = add_made_image(d, "crop", vectorcraft_doc::ImageBlob::new("image/png", png));
         if let Some(n) = d.node_mut(id) {
             n.kind = NodeKind::Image(Box::new(ImageObject { key, width: w, height: h, xf, link: None, placement: Default::default(), pixels: None }));
         }
@@ -1763,8 +1758,7 @@ fn put_pixels(s: &mut Session, id: NodeId, cut: Cut) -> Result<(u32, u32)> {
     let png = fileio::samples_png(px, icc, ppi)?;
     let (width, height) = (png.width, png.height);
     s.edit("Crop Image", |d, _| {
-        let key = unique_key(d, "crop");
-        d.images.insert(key.clone(), png.blob);
+        let key = add_made_image(d, "crop", png.blob);
         if let Some(n) = d.node_mut(id) {
             n.kind = NodeKind::Image(Box::new(ImageObject { key, width, height, xf, link: None, placement: Default::default(), pixels: None }));
         }

@@ -4,6 +4,10 @@
 //! person's seed does. Before the snapshot is returned it is read back and compared with the
 //! document that was written (the gate): a document the room would hold differently is refused.
 //!
+//! A room's document holds the hashes of its pictures, not their bytes: [`Imported::media`] are those of
+//! the file, and [`media_refs`] names those an [`export`] must be given: a picture that no object uses
+//! any more is not among them.
+//!
 //! [`export`] reads a room's snapshot as a person joining does. A room seeded from an SVG is
 //! written as an SVG, any other as a `.vectorcraft`, which keeps everything.
 //!
@@ -13,7 +17,7 @@
 #![doc(test(attr(deny(unsafe_code))))]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -47,6 +51,8 @@ pub enum Error {
     /// The room would hold the document otherwise than the file does: where they first differ.
     Gate(String),
     Write(String),
+    /// The room refers to bytes that were not given: their hashes.
+    Missing(Vec<String>),
     Panic,
 }
 
@@ -60,6 +66,7 @@ impl std::fmt::Display for Error {
             Error::Room(e) => write!(f, "{e}"),
             Error::Gate(d) => write!(f, "a room would not hold this document as the file does ({d})"),
             Error::Write(e) => write!(f, "could not write the file: {e}"),
+            Error::Missing(hashes) => write!(f, "the room's media store lacks {}", hashes.join(", ")),
             Error::Panic => write!(f, "internal error"),
         }
     }
@@ -67,9 +74,14 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// Bytes by their sha256 in hex.
+pub type Media = Vec<(String, Arc<Vec<u8>>)>;
+
 pub struct Imported {
     pub snapshot: Vec<u8>,
     pub schema: u32,
+    /// The bytes the snapshot refers to, by their sha256 in hex.
+    pub media: Media,
     /// What the reader could not bring over from the file.
     pub left_out: Vec<String>,
 }
@@ -119,9 +131,26 @@ fn failed(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
-fn join(snapshot: &[u8]) -> Result<(Session, u64, Link), Error> {
+/// The hashes of the pictures the document uses that `link` has no bytes for.
+fn missing(s: &Session, doc: u64, link: &Link) -> Result<Vec<String>, Error> {
+    let d = s.documents().iter().find(|d| d.uid == doc).ok_or(Error::Panic)?;
+    let used = vectorcraft_format::images_in_use(&d.doc).map_err(|e| Error::Room(failed(e)))?;
+    Ok(link.missing_media_of(&d.doc, &used))
+}
+
+/// Opens a room as a person joining does. Every hash it refers to must be in `media`.
+fn join(snapshot: &[u8], media: &[(String, Arc<Vec<u8>>)]) -> Result<(Session, u64, Link), Error> {
+    let (s, doc, link) = enter(snapshot, media)?;
+    let missing = missing(&s, doc, &link)?;
+    if missing.is_empty() { Ok((s, doc, link)) } else { Err(Error::Missing(missing)) }
+}
+
+fn enter(snapshot: &[u8], media: &[(String, Arc<Vec<u8>>)]) -> Result<(Session, u64, Link), Error> {
     let link = Link::reader();
     link.import(snapshot).map_err(|e| Error::Room(failed(e)))?;
+    for (hash, bytes) in media {
+        link.put_media(hash, bytes.as_ref().clone());
+    }
     let mut s = Session::new();
     let i = s.collab_join(link.clone(), "Room").map_err(|e| Error::Room(failed(e)))?;
     let doc = s.documents().get(i).map(|d| d.uid).ok_or_else(|| Error::Room("the room did not open".into()))?;
@@ -139,32 +168,40 @@ pub fn import(file: &[u8], limits: &Limits) -> Result<Imported, Error> {
         drop(file);
         let opened =
             s.execute("document.open", &json!({"name": format!("room.{format}"), "dataBase64": data})).map_err(|e| Error::Read(failed(e)))?;
-        let left_out =
+        let mut left_out: Vec<String> =
             opened.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(|w| w.as_str().map(str::to_string)).collect();
+        left_out.extend(s.collab_left_out());
         let link = Link::new();
         s.collab_seed(link.clone()).map_err(|e| Error::Room(failed(e)))?;
         link.set_format(format).map_err(|e| Error::Room(failed(e)))?;
         let snapshot = link.snapshot().map_err(|e| Error::Room(failed(e)))?;
+        let media = link.take_media();
         let seeded = s.active().map(|d| d.doc.clone()).ok_or(Error::Panic)?;
-        if let Some(d) = difference(&seeded, &open(&snapshot)?) {
+        if let Some(d) = difference(&seeded, &open(&snapshot, &media)?) {
             return Err(Error::Gate(d));
         }
-        Ok(Imported { snapshot, schema: SCHEMA, left_out })
+        Ok(Imported { snapshot, schema: SCHEMA, media, left_out })
     })
 }
 
-/// Reads a room's snapshot into a document.
-pub fn open(snapshot: &[u8]) -> Result<Document, Error> {
-    let (s, doc, _) = join(snapshot)?;
+/// The hashes of the bytes a room refers to.
+pub fn media_refs(snapshot: &[u8]) -> Result<Vec<String>, Error> {
+    let (s, doc, link) = enter(snapshot, &[])?;
+    missing(&s, doc, &link)
+}
+
+/// Reads a room's snapshot into a document. Every hash it refers to must be in `media`.
+pub fn open(snapshot: &[u8], media: &[(String, Arc<Vec<u8>>)]) -> Result<Document, Error> {
+    let (s, doc, _) = join(snapshot, media)?;
     s.documents().iter().find(|d| d.uid == doc).map(|d| d.doc.as_ref().clone()).ok_or(Error::Panic)
 }
 
-/// Writes a room's snapshot as a file.
-pub fn export(snapshot: &[u8], limits: &Limits) -> Result<Vec<u8>, Error> {
+/// Writes a room's snapshot as a file. Every hash it refers to must be in `media`.
+pub fn export(snapshot: &[u8], media: &[(String, Arc<Vec<u8>>)], limits: &Limits) -> Result<Vec<u8>, Error> {
     too_big(snapshot, limits)?;
-    let snapshot = snapshot.to_vec();
+    let (snapshot, media) = (snapshot.to_vec(), media.to_vec());
     bounded(limits, move || {
-        let (mut s, _, link) = join(&snapshot)?;
+        let (mut s, _, link) = join(&snapshot, &media)?;
         let format = if link.format().as_deref() == Some("svg") { "svg" } else { "vectorcraft" };
         let out = s.execute("document.export", &json!({"format": format})).map_err(|e| Error::Write(failed(e)))?;
         match (out.get("dataBase64").and_then(Value::as_str), out.get("data").and_then(Value::as_str)) {

@@ -1690,7 +1690,7 @@ pub(crate) fn store_image(d: &mut Document, key: &str, full: ImageBlob, linked: 
     let old = d.images.get(key);
     let kept_preview = old.is_some_and(|b| b.proxy.is_some());
     let blob = match old {
-        Some(b) if !b.is_proxy() => ImageBlob { proxy: b.proxy.clone().or(made), ..b.clone() },
+        Some(b) if !b.is_proxy() && !b.bytes.is_empty() => ImageBlob { proxy: b.proxy.clone().or(made), ..b.clone() },
         old => ImageBlob { proxy: old.and_then(|b| b.proxy.clone()).or(made), ..full },
     };
     let blob = if linked { fileio::preview_with_metadata(blob, kept_preview) } else { blob };

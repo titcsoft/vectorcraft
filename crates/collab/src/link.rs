@@ -1,6 +1,6 @@
 //! The byte side of a replica, which a host can hold apart from the document.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -8,6 +8,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use loro::event::{Diff, DiffEvent};
 use loro::{ContainerID, EventTriggerKind, ExportMode, LoroDoc, LoroValue, ValueOrContainer};
 
+use vectorcraft_doc::Document;
+
+use crate::media::Media;
 use crate::schema::{FORMAT_KEY, META, SCHEMA};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -38,13 +41,14 @@ impl std::error::Error for Error {}
 /// The entries imports changed and no apply has taken yet, by root container.
 pub(crate) type Changed = BTreeMap<String, BTreeSet<String>>;
 
-/// The document and how much of this replica's own history it has already handed out. Clones share
-/// both.
+/// The document, how much of this replica's own history it has already handed out, and the bytes the
+/// room keeps apart from the document. Clones share all three.
 #[derive(Clone)]
 pub struct Link {
     doc: LoroDoc,
     taken: Arc<AtomicI32>,
     changed: Arc<Mutex<Changed>>,
+    media: Arc<Mutex<Media>>,
 }
 
 impl Default for Link {
@@ -81,7 +85,7 @@ impl Link {
         let changed: Arc<Mutex<Changed>> = Arc::default();
         let into = changed.clone();
         doc.subscribe_root(Arc::new(move |e| note(&mut lock(&into), &e))).detach();
-        Link { doc, taken: Arc::new(AtomicI32::new(0)), changed }
+        Link { doc, taken: Arc::new(AtomicI32::new(0)), changed, media: Arc::default() }
     }
 
     /// A new empty document that only reads: its peer id is fixed, so what is made from one snapshot is
@@ -159,6 +163,33 @@ impl Link {
             ValueOrContainer::Value(LoroValue::String(s)) => Some(s.to_string()),
             _ => None,
         }
+    }
+
+    /// The bytes this replica wrote a hash for since the last call, by that sha256 in hex: for the
+    /// host to put in the room's media store.
+    pub fn take_media(&self) -> Vec<(String, Arc<Vec<u8>>)> {
+        self.media().take_outbox()
+    }
+
+    /// The hashes the document names whose bytes this replica lacks: for the host to fetch from the
+    /// room's media store and hand to [`Link::put_media`]. Until then those pictures show empty.
+    pub fn missing_media(&self) -> Vec<String> {
+        self.media().missing()
+    }
+
+    /// The same for the pictures of `d` named in `keys` alone.
+    pub fn missing_media_of(&self, d: &Document, keys: &HashSet<String>) -> Vec<String> {
+        self.media().missing_in(d.images.iter().filter(|(k, _)| keys.contains(*k)).map(|(_, b)| b))
+    }
+
+    /// Takes `bytes` as the bytes `sha256` names; the next apply gives them to what lacked them.
+    /// Returns `false`, taking nothing, when they aren't its bytes.
+    pub fn put_media(&self, sha256: &str, bytes: Vec<u8>) -> bool {
+        self.media().put(sha256, bytes)
+    }
+
+    pub(crate) fn media(&self) -> MutexGuard<'_, Media> {
+        lock(&self.media)
     }
 
     pub fn doc(&self) -> &LoroDoc {

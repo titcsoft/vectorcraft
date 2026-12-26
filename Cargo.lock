@@ -9468,9 +9468,11 @@ dependencies = [
 name = "vectorcraft-collab"
 version = "0.25.3"
 dependencies = [
+ "log",
  "loro",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "vectorcraft-doc",
 ]
 
@@ -9731,6 +9733,7 @@ dependencies = [
  "vectorcraft-engine",
  "vectorcraft-format",
  "vectorcraft-text",
+ "vectorcraft-trace",
 ]
 
 [[package]]
