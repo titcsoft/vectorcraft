@@ -5,7 +5,7 @@ use vectorcraft_collab::difference;
 use vectorcraft_doc::NodeId;
 use vectorcraft_engine::Session;
 use vectorcraft_engine::collab::Link;
-use vectorcraft_headless::{Error, Imported, Limits, export, import, media_refs, open};
+use vectorcraft_headless::{Error, Imported, Limits, export, import, media_refs, open, to_pdf};
 
 const SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100"><rect x="10" y="10" width="40" height="30" fill="#ff8800"/><g><circle cx="120" cy="50" r="20" fill="#0044cc"/><path d="M10 90 L60 60 L110 90 Z"/></g></svg>"##;
 
@@ -133,6 +133,22 @@ fn a_room_without_pictures_names_no_media() {
     let room = import(SVG.as_bytes(), &Limits::default()).expect("import");
     assert!(room.media.is_empty());
     assert_eq!(media_refs(&room.snapshot), Ok(Vec::new()));
+}
+
+#[test]
+fn a_file_is_drawn_as_a_pdf_with_a_page_for_each_artboard() {
+    vectorcraft_headless::isolated();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).expect("new");
+    s.execute("artboard.new", &json!({"x": 300, "y": 0, "width": 50, "height": 60})).expect("a second artboard");
+    s.execute("shape.ellipse", &json!({"x": 20, "y": 20, "width": 50, "height": 50})).expect("draw");
+    let file = s.active().map(|d| vectorcraft_format::save(&d.doc, false)).expect("open");
+    let pdf = to_pdf(&file, &Limits::default()).expect("draw");
+    assert!(pdf.starts_with(b"%PDF"));
+    let mut drawn = Session::new();
+    drawn.execute("document.open", &json!({"name": "a.pdf", "dataBase64": vectorcraft_format::base64_encode(&pdf)})).expect("open the PDF");
+    assert_eq!(drawn.active().map(|d| d.doc.artboards.len()), Some(2));
+    assert_eq!(to_pdf(b"PK", &Limits::default()).expect_err("not a drawing"), Error::UnknownFormat);
 }
 
 #[test]
