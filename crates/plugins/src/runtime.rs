@@ -12,6 +12,7 @@ use wasmparser::{CompositeInnerType, Parser, Payload, Validator, WasmFeatures};
 use crate::host::{self, Bridge, CallFailure, Deadline, Host, Import, Report, Run};
 use crate::manifest::{MANIFEST_SECTION, MAX_MANIFEST_BYTES, Manifest, Runtime};
 use crate::permissions::Permission;
+use crate::picked::PickedFiles;
 use crate::{Error, Kind, Result};
 
 /// The plug-in ABI version this host implements (`vc_abi_version` must return it).
@@ -119,10 +120,14 @@ pub const LARGE_FUEL: u64 = 250_000_000;
 /// The limit a run reports when its input and parameters together are past half its memory.
 pub(crate) const SELECTION_TOO_LARGE: &str = "memory budget (the selection is too large to hand over)";
 
-/// A heavy run's budget as people read it: (minutes it may take, times the instructions a light
-/// run gets).
-pub fn heavy_terms() -> (u64, u64) {
-    (HEAVY_WALL_TIME_MS / 60_000, HEAVY_FUEL / Limits::default().fuel_base.max(1))
+/// A heavy run's budget as people read it, for a plug-in of kind `kind`: (minutes it may take,
+/// times the instructions a light run of its kind gets). A heavy filter's run is measured against
+/// a light filter's, a heavy exporter's export against an export's.
+pub fn heavy_terms(kind: crate::Kind) -> (u64, u64) {
+    match kind {
+        crate::Kind::Exporter => (crate::export::WALL_TIME_MS / 60_000, crate::export::HEAVY_FUEL / crate::export::FUEL.max(1)),
+        _ => (HEAVY_WALL_TIME_MS / 60_000, HEAVY_FUEL / Limits::default().fuel_base.max(1)),
+    }
 }
 
 /// Resource limits for running plug-ins.
@@ -152,6 +157,10 @@ pub struct Limits {
     /// ([`crate::export::limits`]).
     pub export_fuel: u64,
     pub export_wall_time_ms: u64,
+    /// The most a heavy exporter's export is given instead of `export_fuel`, in the same
+    /// `export_wall_time_ms` ([`crate::export::HEAVY_FUEL`]). Set it to `export_fuel` to give heavy
+    /// exporters nothing more.
+    pub heavy_export_fuel: u64,
 }
 
 impl Default for Limits {
@@ -168,6 +177,7 @@ impl Default for Limits {
             heavy_wall_time_ms: HEAVY_WALL_TIME_MS,
             export_fuel: crate::export::FUEL,
             export_wall_time_ms: crate::export::WALL_TIME_MS,
+            heavy_export_fuel: crate::export::HEAVY_FUEL,
         }
     }
 }
@@ -647,16 +657,20 @@ impl Plugin {
     pub fn limits(&self) -> &Limits {
         &self.limits
     }
-    /// Does a run take `bytes` of input and parameters together? One past half its memory (less
-    /// for a JavaScript plug-in, whose heap holds the input as text) ends with
-    /// [`SELECTION_TOO_LARGE`] before the plug-in runs.
-    pub fn takes(&self, bytes: usize) -> bool {
+    /// The most bytes of input and parameters together that a run takes: half its memory, less for a
+    /// JavaScript plug-in, whose heap holds the input as text.
+    pub fn max_input_bytes(&self) -> usize {
         let max = self.limits.max_memory_bytes;
-        let js = match &self.code {
-            Code::Js(_) => crate::js::takes(bytes, max),
-            Code::Wasm { .. } => true,
-        };
-        bytes <= i32::MAX as usize && bytes <= max / 2 && js
+        let half = (max / 2).min(i32::MAX as usize);
+        match &self.code {
+            Code::Js(_) => half.min(crate::js::max_input_bytes(max)),
+            Code::Wasm { .. } => half,
+        }
+    }
+    /// Does a run take `bytes` of input and parameters together? One past
+    /// [`Self::max_input_bytes`] ends with [`SELECTION_TOO_LARGE`] before the plug-in runs.
+    pub fn takes(&self, bytes: usize) -> bool {
+        bytes <= self.max_input_bytes()
     }
     /// Its limits with the Large instruction budget: at least [`LARGE_FUEL`] instructions besides
     /// those for each byte of input, and every other limit, the time budget included, as it is. A
@@ -861,7 +875,7 @@ impl Plugin {
     /// [`vectorcraft_doc::cancel::scope`] its progress goes to the scope's sink (a live effect's
     /// doesn't) and `vc_cancelled` sees the scope's Cancel.
     pub fn run_reporting(&self, input: &[u8], params: &[u8], limits: &Limits) -> (Result<Vec<u8>>, Report) {
-        self.run_guarded(input, params, limits, None)
+        self.run_picked(input, params, limits, None, None)
     }
 
     /// [`Plugin::run_reporting`] for a filter whose manifest's `commandAllowlist` names commands:
@@ -869,11 +883,22 @@ impl Plugin {
     /// waits. A failed call fails the run, also when the plug-in goes on and returns an output; the
     /// error names the command.
     pub fn run_calling(&self, input: &[u8], params: &[u8], limits: &Limits, bridge: &mut Bridge<'_>) -> (Result<Vec<u8>>, Report) {
-        self.run_guarded(input, params, limits, Some(bridge))
+        self.run_picked(input, params, limits, None, Some(bridge))
     }
 
-    fn run_guarded(&self, input: &[u8], params: &[u8], limits: &Limits, mut bridge: Option<&mut Bridge<'_>>) -> (Result<Vec<u8>>, Report) {
-        let (mut job, mut step) = self.begin_run(input, params, limits, bridge.is_some());
+    /// [`Plugin::run_reporting`], or with a `bridge` [`Plugin::run_calling`], of a run that a person
+    /// picked `files` for: `vc_file_read` reads those files, by the handles that the parameters give
+    /// ([`PickedFiles::param`]), until the run ends. Files picked for another installation of the
+    /// plug-in read as no files.
+    pub fn run_picked(
+        &self,
+        input: &[u8],
+        params: &[u8],
+        limits: &Limits,
+        files: Option<&Arc<PickedFiles>>,
+        mut bridge: Option<&mut Bridge<'_>>,
+    ) -> (Result<Vec<u8>>, Report) {
+        let (mut job, mut step) = self.begin_picked(input, params, limits, files, bridge.is_some());
         loop {
             match step {
                 Step::Done(out, report) => return (out, report),
@@ -896,10 +921,15 @@ impl Plugin {
     /// ends the step with [`Step::Call`], and [`Plugin::resume_run`] goes on with the answer. The
     /// run's time budget runs on while it waits. In Safe Mode nothing runs ([`Error::SafeMode`]).
     pub fn begin_run(&self, input: &[u8], params: &[u8], limits: &Limits, calls: bool) -> (RunJob, Step) {
+        self.begin_picked(input, params, limits, None, calls)
+    }
+
+    fn begin_picked(&self, input: &[u8], params: &[u8], limits: &Limits, files: Option<&Arc<PickedFiles>>, calls: bool) -> (RunJob, Step) {
         if let Err(e) = crate::safe_mode::check() {
             return (RunJob::default(), Step::Done(Err(e), Report::default()));
         }
-        let (paused, step) = guarded(|| self.begin_inner(input, params, limits, calls));
+        let files = files.filter(|f| f.serial() == self.serial);
+        let (paused, step) = guarded(|| self.begin_inner(input, params, limits, files, calls));
         (RunJob { paused }, step)
     }
 
@@ -918,7 +948,7 @@ impl Plugin {
         step
     }
 
-    fn begin_inner(&self, input: &[u8], params: &[u8], limits: &Limits, calls: bool) -> (Option<Paused>, Step) {
+    fn begin_inner(&self, input: &[u8], params: &[u8], limits: &Limits, files: Option<&Arc<PickedFiles>>, calls: bool) -> (Option<Paused>, Step) {
         if !input.len().checked_add(params.len()).is_some_and(|b| self.takes(b)) {
             return (None, Step::Done(Err(Error::Limit(SELECTION_TOO_LARGE.into())), Report::default()));
         }
@@ -944,6 +974,10 @@ impl Plugin {
         // Calls can be made from `vc_run` on, not from the start function.
         if calls {
             live.store.data_mut().run.allow_calls(m.command_allowlist.clone());
+        }
+        // Nor does the start function read the run's files.
+        if let Some(files) = files {
+            live.store.data_mut().run.give_files(Arc::clone(files));
         }
         // What the start function left of its slice, and the rest of the budget.
         let mut left = start_fuel.saturating_sub(FUEL_SLICE).saturating_add(live.store.get_fuel().unwrap_or(0));

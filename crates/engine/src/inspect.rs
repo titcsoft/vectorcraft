@@ -6,6 +6,7 @@ use vectorcraft_color::BlendMode;
 use vectorcraft_doc::{
     ArrowAlign, CharStyle, Document, LineCap, LineJoin, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer, SymbolBoxes, TextObject, WidthProfile,
 };
+pub(crate) use vectorcraft_engine_art::{char_stroke_scale, scale_layer};
 
 use crate::Session;
 
@@ -304,6 +305,8 @@ fn document_base(s: &Session) -> Value {
         "path": st.path.as_deref().filter(|p| crate::file_access::check_read(p).is_ok()),
         "dirty": st.is_dirty(),
         "revision": st.revision,
+        // With `uid` and `revision`, the base a `document.patch` names.
+        "identity": st.svg_source_draft_identity(),
         "units": d.units.label(),
         "colorMode": format!("{:?}", d.color_mode),
         "canvas": d.canvas.key(),
@@ -314,8 +317,10 @@ fn document_base(s: &Session) -> Value {
         "isolation": st.isolation.map(|l| l.0),
         "selection": st.selection.objects.iter().map(|i| i.0).collect::<Vec<_>>(),
         "selectionBounds": rect_json(d.bounds_of(&st.selection.objects, false)),
-        // The angle the selection's bounding box stands at (counter-clockwise degrees).
-        "selectionRotation": d.bbox_angle(&st.selection.objects),
+        // The angle the selection's bounding box stands at (counter-clockwise degrees), with a key
+        // that a blend turns taken where it is stored, as `selectionBounds` and a node's `rotation`
+        // take it.
+        "selectionRotation": st.selection.box_angle(d),
         // The layer, group or object targeted through the Layers panel (`layer.target`).
         "target": st.selection.target.map(|t| t.0),
         // The key object Align aligns to and Distribute Spacing spaces from (`select.key`).
@@ -513,22 +518,21 @@ pub(crate) fn proxy_text_strokes(t: &TextObject) -> impl Iterator<Item = StrokeL
 }
 
 fn scaled_text_strokes<'a>(t: &TextObject, styles: impl Iterator<Item = &'a CharStyle>) -> impl Iterator<Item = StrokeLayer> {
-    let scale = vectorcraft_doc::Scaling::factor(t.xf).filter(|k| k.is_finite());
+    let scale = t.stroke_scale().or_else(|| vectorcraft_doc::Scaling::factor(t.xf)).filter(|k| k.is_finite() && *k != 1.0);
     styles.map(move |style| {
         let mut st = style.stroke_layer();
         if let Some(k) = scale {
             scale_layer(&mut st, k);
+            // Rounded as `text.getRange {effective: true}` does, so a weight given to type and to a
+            // path is the same weight on both.
+            let round = vectorcraft_doc::text::round_drawn_length;
+            st.width = round(st.width);
+            if let Some(d) = &mut st.dash {
+                d.pattern.iter_mut().chain([&mut d.offset]).for_each(|v| *v = round(*v));
+            }
         }
         st
     })
-}
-
-/// Scale a stroke's weight and dash lengths by `s`.
-pub(crate) fn scale_layer(st: &mut StrokeLayer, s: f64) {
-    st.width *= s;
-    if let Some(d) = &mut st.dash {
-        d.scale(s);
-    }
 }
 
 /// A stroke's options in `stroke.set` terms: cap, join, miterLimit, align, dash (null when

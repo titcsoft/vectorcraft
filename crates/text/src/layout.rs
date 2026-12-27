@@ -15,12 +15,12 @@ use vectorcraft_doc::{
 use crate::GlyphBend;
 use crate::composer::{Breakpoint, Params, compose};
 use crate::fontdb::{FontDb, FontFace};
-use crate::hyphen::points_for;
+use crate::hyphen::{Language, has_polytonic_letter, points_for};
 use crate::justify::{Flex, LineFit, apply_desired, fit_line, is_word_space};
 use crate::kashida;
 use crate::shape::{
-    Punct, SGlyph, Tcy, cap_x_heights, hyphen_glyph, is_cjk, mark_word_ends, no_line_end, no_line_start, punct, run_face, shape_range, shape_runs,
-    soft_line_start, style_metrics,
+    Punct, SGlyph, Tcy, cap_x_heights, is_cjk, mark_word_ends, no_line_end, no_line_start, punct, run_face, shape_range, shape_runs, soft_line_start,
+    style_metrics, upright_spacing_scale,
 };
 use crate::{FirstBaseline, InlineGlyph, LayoutOptions, LineInfo, ListMarker, OtFeatures, PositionedGlyph, TextLayout, VerticalAlign};
 
@@ -43,13 +43,14 @@ use breaking::{break_line, candidates};
 #[cfg(test)]
 pub(crate) use driver::layout_with_ruby_work_limit;
 pub use driver::{
-    decorations, drawn, fit_first_line, fit_source_lines, in_file_fonts, layout, layout_and_ink, layout_for_proof, layout_with, scaled,
+    decorations, drawn, fit_first_line, fit_lines, fit_source_lines, in_file_fonts, layout, layout_and_ink, layout_for_proof, layout_with, scaled,
+    take_source_composer,
 };
 #[cfg(test)]
-pub(crate) use driver::{fit_passes, layout_faces_per_call};
+pub(crate) use driver::{fit_passes, layout_faces_per_call, line_pitch};
 #[cfg(test)]
 pub(crate) use on_path::{layout_trying_each_start, path_arrangements};
-use vertical::{TcyStyle, stands_upright, tate_chu_yoko, upright_cell, upright_centre, upright_extent, whole_character_widths};
+use vertical::{TcyStyle, stands_upright, tate_chu_yoko, upright_across, upright_cell, upright_centre, upright_extent, whole_character_widths};
 
 pub use driver::{envelope_ink, layout_inputs, register_envelope_ink, shared_layout_inputs};
 
@@ -125,6 +126,18 @@ fn takes_cell(g: &SGlyph) -> bool {
     g.adv > 0.0 || g.face.advance(g.gid) > 0.0
 }
 
+/// The hyphen drawn after glyph `g` at a break inside a word ([`crate::shape::hyphen_glyph`]). After
+/// an upright character in vertical type that stands it upright too, it has a cell of its own.
+fn hyphen_glyph(g: &SGlyph) -> SGlyph {
+    let mut h = crate::shape::hyphen_glyph(g);
+    if h.upright && stands_upright(&h) {
+        let (cell, across) = (upright_cell(&h), h.adv);
+        h.dx = (cell - across) * 0.5;
+        h.adv = cell;
+    }
+    h
+}
+
 /// Vertical type on a path: the turn that takes upright glyph `g` (of size `em`, its glyph space
 /// mapped onto the path by `pre`) from its local transform `local` (`unturned` takes its Character
 /// Rotation off) to the path, and where the next glyph of its cluster goes in its glyph space.
@@ -137,8 +150,8 @@ fn takes_cell(g: &SGlyph) -> bool {
 fn upright_path_turn(g: &SGlyph, em: f64, pre: Affine, local: Affine, unturned: Affine, angle: f64, advance: f64) -> (Affine, f64) {
     let cell = if takes_cell(g) { upright_cell(g) } else { advance };
     let (shift, unshift) = (Affine::translate((0.0, -g.bshift)), Affine::translate((0.0, g.bshift)));
-    let about = Point::new(cell * 0.5, -upright_centre(g, cell, em));
-    let mut turn = Affine::translate((g.kern_shift - g.lead, g.face.ideographic_centre() * em))
+    let about = Point::new(cell * 0.5, -upright_centre(g, cell));
+    let mut turn = Affine::translate((g.kern_shift - g.lead, g.face.ideographic_centre() * em + upright_across(g, em)))
         * shift
         * Affine::rotate_about(-std::f64::consts::FRAC_PI_2, about)
         * unshift;
@@ -192,10 +205,9 @@ struct Ctx<'a> {
     /// a quarter turn back (see [`stands_upright`]); [`TextLayout::line_xf`] then stands the lines
     /// up as columns.
     vertical: bool,
-    /// Character panel menu › System Layout. On: positive advances are whole points.
-    system_layout: bool,
-    /// Character panel menu › Fractional Widths. Off, positive advances are whole points.
-    fractional_widths: bool,
+    /// System Layout on or Fractional Widths off (Character panel menu): what positive advances are
+    /// multiples of ([`TextObject::whole_widths`]).
+    whole_widths: Option<f64>,
     /// Vertical type: the upright glyph [`Self::emit`] placed last, as (its byte, the index the
     /// next glyph of its cluster would take, the turn it got, the line-space x that next glyph is
     /// set after), so that a combining mark shaped into the same cluster turns with it.
@@ -261,6 +273,41 @@ impl Ctx<'_> {
         out
     }
 
+    /// Set the Greek glyphs `v` of paragraph `r` to break at the polytonic patterns when the paragraph
+    /// is in polytonic spelling: `elsewhere` (a part of it in another frame of a thread) or in its
+    /// Greek text here. A paragraph without Greek is only looked through for it.
+    fn mark_polytonic(&self, r: &Range<usize>, elsewhere: bool, v: &mut [SGlyph]) {
+        if v.iter().any(|g| g.hyphen_language.is_greek()) && (elsewhere || self.has_polytonic_greek(r)) {
+            for g in v.iter_mut().filter(|g| g.hyphen_language.is_greek()) {
+                g.hyphen_language = Language::PolytonicGreek;
+            }
+        }
+    }
+
+    /// Whether the Greek runs of paragraph `r` hold a letter that only polytonic spelling has.
+    /// Neighboring runs are read as one text: a letter and its marks can be in two of them.
+    fn has_polytonic_greek(&self, r: &Range<usize>) -> bool {
+        let polytonic = |stretch: &Range<usize>| self.text.get(stretch.clone()).is_some_and(has_polytonic_letter);
+        let first = self.runs.partition_point(|(rr, _)| rr.end <= r.start);
+        let mut stretch = r.start..r.start;
+        for (rr, st) in self.runs.iter().skip(first).take_while(|(rr, _)| rr.start < r.end) {
+            #[cfg(test)]
+            count_paragraph_run();
+            if !Language::from_tag(st.language.as_deref()).is_greek() {
+                continue;
+            }
+            let (a, b) = (rr.start.max(r.start), rr.end.min(r.end));
+            if stretch.end != a {
+                if polytonic(&stretch) {
+                    return true;
+                }
+                stretch.start = a;
+            }
+            stretch.end = b;
+        }
+        polytonic(&stretch)
+    }
+
     /// Shape paragraph `r` (its bidi resolution `bidi`, its attributes `para`). A Standard composer
     /// sets a complex script glyph by glyph ([`OtFeatures::unshaped_complex`]).
     fn shape_para(&self, r: Range<usize>, bidi: Option<&BidiInfo<'_>>, para: &ParaStyle) -> Vec<SGlyph> {
@@ -278,7 +325,7 @@ impl Ctx<'_> {
     /// Layout on or Fractional Widths off, whole-point advances.
     fn finish_shaping<'s>(&self, v: &mut [SGlyph], style: impl Fn(&SGlyph) -> &'s CharStyle) {
         if self.vertical {
-            tate_chu_yoko(v, self.system_layout || !self.fractional_widths, |g| {
+            tate_chu_yoko(v, self.whole_widths, |g| {
                 let st = style(g);
                 // Type on a path sets warichu characters as they are, its digits included.
                 let warichu = st.warichu && !self.on_path;
@@ -287,46 +334,50 @@ impl Ctx<'_> {
             // An upright glyph advances down the column by its vertical advance (the font's vertical
             // metrics; without them at least one em, as CJK fonts' is), centred across it: a narrow
             // mark like § must not overlap its neighbours. A combining mark shaped into the cluster
-            // of the glyph before it takes no cell of its own: it turns with that glyph (`emit`).
+            // of the glyph before it takes no cell of its own: it turns with that glyph (`emit`). A
+            // tate-chu-yoko block has its one cell already, which holds its upright glyphs.
             for i in 0..v.len() {
                 let continues = continues_cluster(i.checked_sub(1).and_then(|p| v.get(p)), v.get(i));
-                if continues || !v.get(i).is_some_and(stands_upright) {
+                if continues || !v.get(i).is_some_and(|g| g.tcy.is_none() && stands_upright(g)) {
                     continue;
                 }
+                let end = (i + 1..v.len()).find(|&j| !continues_cluster(v.get(j - 1), v.get(j))).unwrap_or(v.len());
+                // Its tracking, manual kerning and Insert Aki run down the column with its height,
+                // so they take the Vertical Scale as it does.
+                let spacing_scale = v.get(i).map_or(1.0, |g| upright_spacing_scale(style(g)));
                 // Tsume measured the cluster across its glyphs' widths when it was shaped: an
                 // upright glyph's blank space runs down its cell, so that is taken back first.
-                let measured_down = v.get(i).is_some_and(|g| g.tcy.is_none());
-                if measured_down {
-                    let end = (i + 1..v.len()).find(|&j| !continues_cluster(v.get(j - 1), v.get(j))).unwrap_or(v.len());
-                    let tsume = v.get(end - 1).map_or(0.0, |g| g.tsume);
-                    for g in v.get_mut(i..end).unwrap_or_default() {
-                        g.dx += g.tsume_shift;
-                        g.tsume_shift = 0.0;
-                    }
-                    if let Some(g) = v.get_mut(end - 1) {
-                        g.adv += tsume;
-                        g.tsume = 0.0;
-                    }
+                // What is left of each advance (the font's, with its pair kerning) was shaped at the
+                // Horizontal Scale.
+                for g in v.get_mut(i..end).unwrap_or_default() {
+                    g.upright = true;
+                    g.dx += g.tsume_shift;
+                    g.tsume_shift = 0.0;
+                    let shaped = g.adv + g.tsume - g.spacing;
+                    g.tsume = 0.0;
+                    g.scale_spacing(spacing_scale);
+                    g.adv = shaped * if g.sx > 0.0 { g.sy / g.sx } else { 1.0 } + g.spacing;
                 }
-                let Some(g) = v.get_mut(i).filter(|g| g.adv > 0.0) else { continue };
+                // A glyph with a width of its own keeps its cell however far tracking closes it up.
+                let Some(g) = v.get_mut(i).filter(|g| g.adv.max(g.adv - g.spacing) > 0.0) else { continue };
                 let cell = upright_cell(g);
-                let extra = cell - g.face.advance(g.gid) * g.sx;
-                g.dx += extra * 0.5;
-                g.adv += extra;
+                let advance = g.face.advance(g.gid);
+                g.dx += (cell - advance * g.sx) * 0.5;
+                g.adv += cell - advance * g.sy;
                 // Proportional Metrics: `vpal` (and the vertical kerning with it) moves it and
                 // changes its length down the column, in fonts with vertical metrics (else the cell
                 // stays as it is, #966).
                 let mut length = cell;
-                if let Some(a) = g.vpal.filter(|_| g.tcy.is_none() && g.face.vertical_glyph(g.gid).is_some()) {
+                if let Some(a) = g.vpal.filter(|_| g.face.vertical_glyph(g.gid).is_some()) {
                     g.dx += a.dx;
                     g.dy += a.dy;
                     g.adv += a.advance;
                     g.proportional = a.proportional;
                     length += a.advance;
                 }
-                let st = style(g);
-                if measured_down && st.tsume > 0.0 {
-                    self.tighten_upright(g, cell, length, st.size, st.tsume);
+                let tsume = style(g).tsume;
+                if tsume > 0.0 {
+                    self.tighten_upright(g, cell, length, tsume);
                 }
             }
         }
@@ -334,26 +385,26 @@ impl Ctx<'_> {
         // tate-chu-yoko and the upright cells have set the glyphs' lengths along it. Type on a path
         // sets them as they are.
         if !self.on_path {
-            warichu::warichu(v, self.text, (self.vertical, self.system_layout || !self.fractional_widths), |g| warichu::WariStyle::of(style(g)));
+            warichu::warichu(v, self.text, (self.vertical, self.whole_widths), |g| warichu::WariStyle::of(style(g)));
         }
         // System Layout or Fractional Widths off: whole-point advances, after tate-chu-yoko and the
         // upright cell have set the widths the line breaker will use. A zero advance stays zero.
-        if self.system_layout || !self.fractional_widths {
-            whole_character_widths(v);
+        if let Some(unit) = self.whole_widths {
+            whole_character_widths(v, unit);
         }
     }
 
-    /// Tsume `tsume` on upright glyph `g` in vertical type, in type of size `em`, its cell `cell`
-    /// long down the column and `length` long with the Proportional Metrics change to it: its share
-    /// of the blank space above and below what it paints, inside that length, comes out of its
-    /// advance, and it is drawn the share above it earlier, keeping its shape. A combining mark in
-    /// its cluster moves with it. A glyph that paints nothing keeps its place and length.
-    fn tighten_upright(&self, g: &mut SGlyph, cell: f64, length: f64, em: f64, tsume: f64) {
+    /// Tsume `tsume` on upright glyph `g` in vertical type, its cell `cell` long down the column
+    /// and `length` long with the Proportional Metrics change to it: its share of the blank space
+    /// above and below what it paints, inside that length, comes out of its advance, and it is
+    /// drawn the share above it earlier, keeping its shape. A combining mark in its cluster moves
+    /// with it. A glyph that paints nothing keeps its place and length.
+    fn tighten_upright(&self, g: &mut SGlyph, cell: f64, length: f64, tsume: f64) {
         let Some(b) = crate::shape::painted_box(self.db, g) else { return };
         // The glyph turns about the center of its cell, which is `upright_centre` above the
         // baseline: a point of it in font units (y down) lands that far below the center, down the
         // column from the top of the cell.
-        let centre = cell * 0.5 + upright_centre(g, cell, em) + g.dy;
+        let centre = cell * 0.5 + upright_centre(g, cell) + g.dy;
         let (a, z) = (centre + b.y0 * g.sy, centre + b.y1 * g.sy);
         let Some((above, below)) = crate::shape::tsume_shares((a.min(z), a.max(z)), length, tsume) else { return };
         g.kern_shift -= above;
@@ -515,6 +566,8 @@ impl Ctx<'_> {
             Affine::IDENTITY
         };
         let mut m = pre * local;
+        // Vertical type: this glyph shares the cell of the upright glyph before it (a combining mark).
+        let mut in_cell_before = false;
         // Vertical type on a path: an upright glyph's cell in font units, as (its length with the
         // Proportional Metrics change to it, the height of its top above the baseline).
         let path_cell = (self.vertical && self.on_path && g.inline.is_none() && g.tcy.is_none() && takes_cell(g) && stands_upright(g) && g.sy != 0.0)
@@ -580,6 +633,7 @@ impl Ctx<'_> {
                 // A later glyph of an upright glyph's cluster: set after it as the shaper placed it,
                 // and turned with it, in its glyph space.
                 m = turn * Affine::translate((after, 0.0)) * local;
+                in_cell_before = true;
                 self.upright_cluster = Some((g.byte, next + 1, turn, after));
             } else {
                 let (turn, after) = upright_path_turn(g, self.style_at(g.byte).size, pre, local, unturned, angle, advance);
@@ -609,6 +663,7 @@ impl Ctx<'_> {
                 // A later glyph of an upright glyph's cluster: set after it as the shaper placed
                 // it, and turned with it.
                 m = shift * turn * Affine::translate((after - origin.x, 0.0)) * unshift * m;
+                in_cell_before = true;
                 self.upright_cluster = Some((g.byte, next + 1, turn, after));
             } else {
                 // Turned about the centre of its cell, which the column's centre line runs through:
@@ -619,8 +674,8 @@ impl Ctx<'_> {
                 // A leading space taken off moves it up the column after the turn, and the space
                 // before a column's first character down it (moving the turning point instead
                 // would move it across the column too).
-                let turn = Affine::translate((g.kern_shift - g.lead, 0.0))
-                    * Affine::rotate_about(-std::f64::consts::FRAC_PI_2, Point::new(origin.x + cell * 0.5, origin.y - upright_centre(g, cell, em)));
+                let turn = Affine::translate((g.kern_shift - g.lead, upright_across(g, em)))
+                    * Affine::rotate_about(-std::f64::consts::FRAC_PI_2, Point::new(origin.x + cell * 0.5, origin.y - upright_centre(g, cell)));
                 m = shift * turn * unshift * m;
                 // Its own advance across, from where the cell centres it: where the shaper set the
                 // next glyph of its cluster.
@@ -642,7 +697,8 @@ impl Ctx<'_> {
         // scaling `pre` adds. In vertical type, an upright glyph's own length down the column is
         // its cell with the Proportional Metrics change to it, and a tate-chu-yoko glyph takes its
         // advance, as an inline graphic does.
-        let upright = self.vertical && g.inline.is_none() && g.tcy.is_none() && takes_cell(g) && stands_upright(g);
+        let upright = self.vertical && g.inline.is_none() && g.tcy.is_none() && !in_cell_before && takes_cell(g) && stands_upright(g);
+        let path_cell = path_cell.filter(|_| upright);
         let width = if g.inline.is_some() || (self.vertical && g.tcy.is_some()) {
             advance
         } else if upright {
@@ -696,6 +752,7 @@ impl Ctx<'_> {
             xf: m,
             // Vertical type keeps its logical order down the column.
             rtl: g.level.is_rtl() && !self.vertical,
+            upright,
             scale: 1.0,
             image,
             colour,
@@ -811,6 +868,7 @@ mod emit_kashida_mark_last {
             sx: face.upem.recip() * 48.0,
             sy: face.upem.recip() * 48.0,
             spacing_em: 48.0,
+            spacing: 0.0,
             bshift: 0.0,
             rotation: 0.0,
             ascent: 40.0,
@@ -831,6 +889,7 @@ mod emit_kashida_mark_last {
             level: Level::rtl(),
             no_break: false,
             vertical_roman: false,
+            upright: false,
             cursive: true,
             hyphen_language: crate::hyphen::Language::English,
         }) else {
@@ -855,8 +914,7 @@ mod emit_kashida_mark_last {
             default: letter.clone(),
             opts: &opts,
             vertical: false,
-            system_layout: false,
-            fractional_widths: true,
+            whole_widths: None,
             upright_cluster: None,
             tcy_block: None,
             out: TextLayout::default(),
@@ -880,6 +938,7 @@ mod emit_kashida_mark_last {
             sx: face.upem.recip() * 48.0,
             sy: face.upem.recip() * 48.0,
             spacing_em: 48.0,
+            spacing: 0.0,
             bshift: 0.0,
             rotation: 0.0,
             ascent: 40.0,
@@ -900,6 +959,7 @@ mod emit_kashida_mark_last {
             level: Level::rtl(),
             no_break: false,
             vertical_roman: false,
+            upright: false,
             cursive: true,
             hyphen_language: crate::hyphen::Language::English,
         };
@@ -928,8 +988,7 @@ mod emit_kashida_mark_last {
             default: letter.clone(),
             opts: &opts,
             vertical: false,
-            system_layout: false,
-            fractional_widths: true,
+            whole_widths: None,
             upright_cluster: None,
             tcy_block: None,
             out: TextLayout::default(),
