@@ -13,6 +13,8 @@
 //! which is both. That file carries the native document, so VectorCraft opens it whole;
 //! [`Imported::lost_on_save`] says beforehand what other apps don't get of it.
 //!
+//! [`to_pdf`] draws a file with no room: a page for each artboard, for a server's previews.
+//!
 //! Each call is bounded: the input size is capped and the call runs under a deadline. A deadline
 //! can only abandon a call that does not return, not stop it, so the caller should still run each
 //! call in a process of its own with a memory limit, as collab-server does.
@@ -179,17 +181,43 @@ fn enter(snapshot: &[u8], media: &[(String, Arc<Vec<u8>>)]) -> Result<(Session, 
     Ok((s, doc, link))
 }
 
+/// Opens a file as File › Open does, and gives the reply with its warnings.
+fn open_file(file: Vec<u8>, format: &str) -> Result<(Session, Value), Error> {
+    let mut s = Session::new();
+    let data = vectorcraft_format::base64_encode(&file);
+    drop(file);
+    let opened = s.execute("document.open", &json!({"name": format!("room.{format}"), "dataBase64": data})).map_err(|e| Error::Read(failed(e)))?;
+    Ok((s, opened))
+}
+
+/// The file in an export's reply.
+fn file_in(reply: &Value) -> Result<Vec<u8>, Error> {
+    match (reply.get("dataBase64").and_then(Value::as_str), reply.get("data").and_then(Value::as_str)) {
+        (Some(b), _) => vectorcraft_format::base64_decode(b).ok_or_else(|| Error::Write("the export is damaged".into())),
+        (None, Some(text)) => Ok(text.as_bytes().to_vec()),
+        _ => Err(Error::Write("the export holds no file".into())),
+    }
+}
+
+/// Draws a file as a PDF with a page for each artboard.
+pub fn to_pdf(file: &[u8], limits: &Limits) -> Result<Vec<u8>, Error> {
+    too_big(file, limits)?;
+    let format = sniff(file).ok_or(Error::UnknownFormat)?;
+    let file = file.to_vec();
+    bounded(limits, move || {
+        let (mut s, _) = open_file(file, format)?;
+        let reply = s.execute("document.export", &json!({"format": "pdf", "range": "all"})).map_err(|e| Error::Write(failed(e)))?;
+        file_in(&reply)
+    })
+}
+
 /// Writes a file into a new room.
 pub fn import(file: &[u8], limits: &Limits) -> Result<Imported, Error> {
     too_big(file, limits)?;
     let format = sniff(file).ok_or(Error::UnknownFormat)?;
     let file = file.to_vec();
     bounded(limits, move || {
-        let mut s = Session::new();
-        let data = vectorcraft_format::base64_encode(&file);
-        drop(file);
-        let opened =
-            s.execute("document.open", &json!({"name": format!("room.{format}"), "dataBase64": data})).map_err(|e| Error::Read(failed(e)))?;
+        let (mut s, opened) = open_file(file, format)?;
         let mut left_out = warnings(&opened);
         left_out.extend(s.collab_left_out());
         // An export has only the room to write from.
@@ -228,11 +256,6 @@ pub fn export(snapshot: &[u8], media: &[(String, Arc<Vec<u8>>)], limits: &Limits
     let (snapshot, media) = (snapshot.to_vec(), media.to_vec());
     bounded(limits, move || {
         let (mut s, _, link) = join(&snapshot, &media)?;
-        let out = write(&mut s, written_as(link.format().as_deref()))?;
-        match (out.get("dataBase64").and_then(Value::as_str), out.get("data").and_then(Value::as_str)) {
-            (Some(b), _) => vectorcraft_format::base64_decode(b).ok_or_else(|| Error::Write("the export is damaged".into())),
-            (None, Some(text)) => Ok(text.as_bytes().to_vec()),
-            _ => Err(Error::Write("the export holds no file".into())),
-        }
+        file_in(&write(&mut s, written_as(link.format().as_deref()))?)
     })
 }
