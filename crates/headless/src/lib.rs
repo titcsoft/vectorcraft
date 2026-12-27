@@ -8,8 +8,10 @@
 //! the file, and [`media_refs`] names those an [`export`] must be given: a picture that no object uses
 //! any more is not among them.
 //!
-//! [`export`] reads a room's snapshot as a person joining does. A room seeded from an SVG is
-//! written as an SVG, any other as a `.vectorcraft`, which keeps everything.
+//! [`export`] reads a room's snapshot as a person joining does and writes a file of the kind the
+//! room came from: an SVG, a `.vectorcraft`, or for a PDF or `.ai` file a PDF-compatible `.ai`,
+//! which is both. That file carries the native document, so VectorCraft opens it whole;
+//! [`Imported::lost_on_save`] says beforehand what other apps don't get of it.
 //!
 //! Each call is bounded: the input size is capped and the call runs under a deadline. A deadline
 //! can only abandon a call that does not return, not stop it, so the caller should still run each
@@ -82,8 +84,10 @@ pub struct Imported {
     pub schema: u32,
     /// The bytes the snapshot refers to, by their sha256 in hex.
     pub media: Media,
-    /// What the reader could not bring over from the file.
+    /// What the reader could not bring over from the file, and what people in the room don't see.
     pub left_out: Vec<String>,
+    /// What the file held that a file written from the room lacks, for other apps too.
+    pub lost_on_save: Vec<String>,
 }
 
 fn bounded<T: Send + 'static>(limits: &Limits, work: impl FnOnce() -> Result<T, Error> + Send + 'static) -> Result<T, Error> {
@@ -127,6 +131,24 @@ fn sniff(file: &[u8]) -> Option<&'static str> {
     (head.trim_start().starts_with('{') || file.starts_with(&[0x1f, 0x8b])).then_some("vectorcraft")
 }
 
+/// The format a room is written in, by the format of the file it was made from.
+fn written_as(format: Option<&str>) -> &'static str {
+    match format {
+        Some("svg") => "svg",
+        Some("pdf") => "ai",
+        _ => "vectorcraft",
+    }
+}
+
+/// The warnings in a command's reply.
+fn warnings(reply: &Value) -> Vec<String> {
+    reply.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(|w| w.as_str().map(str::to_string)).collect()
+}
+
+fn write(s: &mut Session, format: &str) -> Result<Value, Error> {
+    s.execute("document.export", &json!({"format": format})).map_err(|e| Error::Write(failed(e)))
+}
+
 fn failed(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
@@ -168,9 +190,13 @@ pub fn import(file: &[u8], limits: &Limits) -> Result<Imported, Error> {
         drop(file);
         let opened =
             s.execute("document.open", &json!({"name": format!("room.{format}"), "dataBase64": data})).map_err(|e| Error::Read(failed(e)))?;
-        let mut left_out: Vec<String> =
-            opened.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(|w| w.as_str().map(str::to_string)).collect();
+        let mut left_out = warnings(&opened);
         left_out.extend(s.collab_left_out());
+        // An export has only the room to write from.
+        let mut lost_on_save = left_out.clone();
+        if format != "vectorcraft" {
+            lost_on_save.extend(warnings(&write(&mut s, written_as(Some(format)))?));
+        }
         let link = Link::new();
         s.collab_seed(link.clone()).map_err(|e| Error::Room(failed(e)))?;
         link.set_format(format).map_err(|e| Error::Room(failed(e)))?;
@@ -180,7 +206,7 @@ pub fn import(file: &[u8], limits: &Limits) -> Result<Imported, Error> {
         if let Some(d) = difference(&seeded, &open(&snapshot, &media)?) {
             return Err(Error::Gate(d));
         }
-        Ok(Imported { snapshot, schema: SCHEMA, media, left_out })
+        Ok(Imported { snapshot, schema: SCHEMA, media, left_out, lost_on_save })
     })
 }
 
@@ -202,8 +228,7 @@ pub fn export(snapshot: &[u8], media: &[(String, Arc<Vec<u8>>)], limits: &Limits
     let (snapshot, media) = (snapshot.to_vec(), media.to_vec());
     bounded(limits, move || {
         let (mut s, _, link) = join(&snapshot, &media)?;
-        let format = if link.format().as_deref() == Some("svg") { "svg" } else { "vectorcraft" };
-        let out = s.execute("document.export", &json!({"format": format})).map_err(|e| Error::Write(failed(e)))?;
+        let out = write(&mut s, written_as(link.format().as_deref()))?;
         match (out.get("dataBase64").and_then(Value::as_str), out.get("data").and_then(Value::as_str)) {
             (Some(b), _) => vectorcraft_format::base64_decode(b).ok_or_else(|| Error::Write("the export is damaged".into())),
             (None, Some(text)) => Ok(text.as_bytes().to_vec()),

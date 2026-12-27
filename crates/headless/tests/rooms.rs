@@ -1,10 +1,11 @@
 //! Files into rooms and back.
 
 use serde_json::json;
+use vectorcraft_collab::difference;
 use vectorcraft_doc::NodeId;
 use vectorcraft_engine::Session;
 use vectorcraft_engine::collab::Link;
-use vectorcraft_headless::{Error, Limits, export, import, media_refs, open};
+use vectorcraft_headless::{Error, Imported, Limits, export, import, media_refs, open};
 
 const SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100"><rect x="10" y="10" width="40" height="30" fill="#ff8800"/><g><circle cx="120" cy="50" r="20" fill="#0044cc"/><path d="M10 90 L60 60 L110 90 Z"/></g></svg>"##;
 
@@ -47,6 +48,36 @@ fn a_native_file_comes_back_native() {
     assert!(out == export(&room.snapshot, &room.media, &Limits::default()).expect("export"), "the same file each time");
     let (a, b) = (vectorcraft_format::load(&file).expect("load"), vectorcraft_format::load(&out).expect("load"));
     assert_eq!(a.layers, b.layers);
+}
+
+#[test]
+fn an_ai_file_comes_back_as_an_ai_file_that_holds_the_whole_document() {
+    vectorcraft_headless::isolated();
+    let mut s = Session::new();
+    s.execute("document.open", &json!({"name": "a.svg", "dataBase64": vectorcraft_format::base64_encode(SVG.as_bytes())})).expect("open");
+    let ai = s.execute("document.export", &json!({"format": "ai"})).expect("export");
+    let ai = vectorcraft_format::base64_decode(ai["dataBase64"].as_str().expect("bytes")).expect("base64");
+    let room = import(&ai, &Limits::default()).expect("import");
+    let out = export(&room.snapshot, &room.media, &Limits::default()).expect("export");
+    assert!(out.starts_with(b"%PDF"), "a file other apps open too");
+    assert!(out == export(&room.snapshot, &room.media, &Limits::default()).expect("export"), "the same file each time");
+    let again = import(&out, &Limits::default()).expect("the export opens");
+    let doc = |r: &Imported| open(&r.snapshot, &r.media).expect("open");
+    assert_eq!(difference(&doc(&room), &doc(&again)), None);
+}
+
+/// Illustrator gets a stroke inside a path as a filled outline.
+#[test]
+fn an_ai_file_says_beforehand_what_other_apps_lose() {
+    vectorcraft_headless::isolated();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).expect("new");
+    s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 50, "height": 50})).expect("draw");
+    s.execute("stroke.set", &json!({"align": "inside", "weight": 4})).expect("a stroke inside the path");
+    let ai = s.execute("document.export", &json!({"format": "ai"})).expect("export");
+    let ai = vectorcraft_format::base64_decode(ai["dataBase64"].as_str().expect("bytes")).expect("base64");
+    let room = import(&ai, &Limits::default()).expect("import");
+    assert!(room.lost_on_save.iter().any(|w| w.contains("other apps")), "{:?}", room.lost_on_save);
 }
 
 /// An SVG with a picture in it.
