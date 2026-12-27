@@ -677,3 +677,14 @@ fn a_room_of_the_schema_before_is_not_opened() {
     let refused = Session::new().collab_join(link, "Room").expect_err("another schema").to_string();
     assert!(refused.contains("schema 2"), "{refused}");
 }
+
+#[test]
+fn a_closed_document_of_a_room_is_not_reopened_without_its_room() {
+    let mut p = room(2, |_| {});
+    let s = &mut p[1].s;
+    s.execute("file.new", &json!({"name": "Own"})).expect("a document");
+    s.keep_closed(None, |s| s.execute("file.close", &json!({"index": 1}))).expect("closes");
+    s.keep_closed(None, |s| s.execute("file.close", &json!({"index": 0}))).expect("closes");
+    let listed: Vec<_> = s.closed_documents().iter().map(|c| c.title()).collect();
+    assert_eq!(listed, ["Own"]);
+}

@@ -227,8 +227,12 @@ impl Session {
     }
 
     /// Put `st`, just closed, on the list. `tabs` are the uids of the documents that were open with
-    /// it, in tab order.
+    /// it, in tab order. A document in a room is not listed: it would come back as a copy of its
+    /// own, which looks shared and is not. Joining the room again brings the document back.
     pub(super) fn list_closed(&mut self, mut st: DocState, tabs: Vec<u64>) {
+        if self.in_room(st.uid) {
+            return;
+        }
         // A preview in progress is not part of the document.
         if let Some(it) = st.interaction.take() {
             st.doc = it.doc;

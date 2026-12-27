@@ -51,6 +51,10 @@ impl Session {
         self.rooms.iter().find(|r| r.doc == doc)
     }
 
+    pub(crate) fn in_room(&self, doc: u64) -> bool {
+        self.room(doc).is_some()
+    }
+
     /// Writes the active document into the empty room `link` and co-edits it from then on.
     pub fn collab_seed(&mut self, link: Link) -> Result<()> {
         let st = self.active_mut().ok_or(EngineError::NoDocument)?;
