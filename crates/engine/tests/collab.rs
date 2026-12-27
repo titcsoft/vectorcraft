@@ -665,3 +665,15 @@ fn random_work_with_late_updates_ends_the_same_for_everyone() {
     }
     assert!(done > 20 * usize::try_from(seeds).expect("a count"), "only {done} steps did something");
 }
+
+#[test]
+fn a_room_of_the_schema_before_is_not_opened() {
+    let p = room(1, |_| {});
+    let link = Link::new();
+    link.import(&p[0].link.snapshot().expect("snapshot")).expect("import");
+    // Its Pucker & Bloat amounts would draw twice as strong.
+    link.doc().get_map("meta").insert("schema", 2).expect("writes");
+    link.doc().commit();
+    let refused = Session::new().collab_join(link, "Room").expect_err("another schema").to_string();
+    assert!(refused.contains("schema 2"), "{refused}");
+}
