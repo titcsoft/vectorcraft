@@ -376,11 +376,11 @@ fn random_work_ends_the_same_for_everyone() {
         }
         sync(&mut p);
         for _ in 0..12 {
-            for who in 0..3 {
+            for person in &mut p {
                 for _ in 0..r.below(3) {
                     let ids: Vec<u64> = {
                         let mut ids = Vec::new();
-                        p[who].d().visit_stored(|n, _| ids.push(n.id.0));
+                        person.d().visit_stored(|n, _| ids.push(n.id.0));
                         ids
                     };
                     let pick = ids[r.below(ids.len())];
@@ -396,8 +396,8 @@ fn random_work_ends_the_same_for_everyone() {
                         _ => ("layer.new", json!({})),
                     };
                     // A step may not apply to what is selected; it then changes nothing.
-                    let _ = p[who].s.execute("select.set", &json!({"ids": [pick, other]}));
-                    done += usize::from(p[who].s.execute(id, &params).is_ok());
+                    let _ = person.s.execute("select.set", &json!({"ids": [pick, other]}));
+                    done += usize::from(person.s.execute(id, &params).is_ok());
                 }
             }
             sync(&mut p);
