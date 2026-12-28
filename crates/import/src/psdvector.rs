@@ -237,7 +237,8 @@ fn subpath(outline: &mut BezPath, knots: &[PsdKnot], closed: bool, frame: Frame)
         } else {
             outline.curve_to(a, b, p);
         }
-        Ok(())
+        // Typed: another crate of the same build can implement `From<()>` for its errors, as aws-lc-rs does.
+        Ok::<(), ()>(())
     };
     for pair in knots.windows(2) {
         if let [from, to] = pair {
