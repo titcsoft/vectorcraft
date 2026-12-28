@@ -513,6 +513,12 @@ pub(crate) struct JoinedScope {
     /// The state that also changes without an undo step, from when the scope began, moved on by each
     /// Undo and Redo of a step outside the group: what playback reaches without the scope's own changes.
     pub(crate) kept: crate::cmd::Unrecorded,
+    /// The document when the scope began, which canceling it puts back, and the one that the group's
+    /// undo step kept then. Others' changes to a shared document come into both.
+    pub(crate) doc: Arc<Document>,
+    pub(crate) first: Option<Arc<Document>>,
+    /// The symbol editing return when the scope began, which canceling it puts back.
+    pub(crate) symbol_edit_return: crate::cmd::symboledit::Return,
 }
 
 /// A `command.batch` journal entry's number and the steps of it that belong to an undo group
@@ -571,12 +577,9 @@ pub struct UndoScope {
     pub(crate) journal: usize,
     /// Number of identity edits already committed in a joined group.
     pub(crate) swatch_edits: usize,
-    /// When the document's undo group was open already: the document, its selection and the document
-    /// that the group's undo step keeps, as they were when the scope began; `None` when the scope
-    /// opened the group.
-    pub(crate) joined: Option<(Arc<Document>, Selection, Option<Arc<Document>>)>,
-    /// The symbol editing return when the scope began, which canceling a joined scope puts back.
-    pub(crate) symbol_edit_return: crate::cmd::symboledit::Return,
+    /// The selection when the scope began, when the document's undo group was open already; `None`
+    /// when the scope opened the group.
+    pub(crate) joined: Option<Selection>,
     /// The isolated object when the scope began: canceling a joined scope isolates it again when
     /// the scope's edits removed it or ended isolation.
     pub(crate) isolation: Option<NodeId>,

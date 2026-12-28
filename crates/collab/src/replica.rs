@@ -10,7 +10,10 @@ use vectorcraft_doc::{Document, Node};
 use crate::link::{Error, Link};
 use crate::media::{Media, lost_its_bytes};
 use crate::order;
-use crate::schema::{FIELD, IMAGES, MAPS, META, NODE, NOT_FIELDS, OWN_FIELDS, OWN_UNKNOWN, PLACE, REQUIRED, SCHEMA, SCHEMA_KEY, in_lane, lane};
+use crate::parts;
+use crate::schema::{
+    ARTBOARDS, FIELD, IMAGES, META, NODE, NOT_FIELDS, OWN_FIELDS, OWN_UNKNOWN, PLACE, REQUIRED, SCHEMA, SCHEMA_KEY, UNKNOWN, in_lane, lane,
+};
 use crate::tree::{Flat, ROOT, bare, rebase};
 
 type Fields = BTreeMap<String, String>;
@@ -94,7 +97,7 @@ fn is_image(field: &str) -> bool {
     field.strip_prefix(IMAGES).is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// Every shared part of the document but the tree.
+/// Every shared part of the document but the tree, by the key of its entry ([`parts`]).
 fn fields(frame: &Document, media: &mut Media) -> Result<Fields, Error> {
     let Value::Object(all) = loro(serde_json::to_value(frame))? else { return Ok(Fields::new()) };
     let mut out = Fields::new();
@@ -103,17 +106,19 @@ fn fields(frame: &Document, media: &mut Media) -> Result<Fields, Error> {
             continue;
         }
         match v {
-            Value::Object(entries) if MAPS.contains(&k.as_str()) => {
-                for (e, mut v) in entries.into_iter().filter(|(e, _)| !OWN_UNKNOWN.contains(&e.as_str())) {
-                    if let (true, Some(entry), Some(blob)) = (k == IMAGES, v.as_object_mut(), frame.images.get(&e)) {
+            Value::Object(entries) if k == IMAGES => {
+                for (e, mut v) in entries {
+                    if let (Some(entry), Some(blob)) = (v.as_object_mut(), frame.images.get(&e)) {
                         media.name(entry, blob);
                     }
                     out.insert(format!("{k}/{e}"), v.to_string());
                 }
             }
-            v => {
-                out.insert(k, v.to_string());
+            Value::Object(mut entries) if k == UNKNOWN => {
+                entries.retain(|e, _| !OWN_UNKNOWN.contains(&e.as_str()));
+                parts::split(&k, Value::Object(entries), &mut out);
             }
+            v => parts::split(&k, v, &mut out),
         }
     }
     Ok(out)
@@ -125,7 +130,10 @@ fn from_fields(fields: &Fields, own: Option<&Document>, next_id: u64, media: &mu
     if let Some(own) = own {
         // Not saved, but the copies of a document carry them.
         d.link_given = own.link_given.clone();
+        d.retired_artboard_id = own.retired_artboard_id.clone();
         d.unresolved_fonts = own.unresolved_fonts.clone();
+        d.mask_edit = own.mask_edit;
+        d.symbol_edit = own.symbol_edit.clone();
     }
     for (key, blob) in &mut d.images {
         if let Some(entry) = fields.get(&format!("{IMAGES}/{key}")) {
@@ -138,15 +146,15 @@ fn from_fields(fields: &Fields, own: Option<&Document>, next_id: u64, media: &mu
 /// The same with no bytes in its pictures.
 fn without_bytes(fields: &Fields, own: Option<&Document>, next_id: u64) -> Result<Document, Error> {
     let mut all = Map::new();
-    let mut parts: BTreeMap<&str, Map<String, Value>> = BTreeMap::new();
+    let (mut images, mut own_unknown, mut others) = (Map::new(), Map::new(), Vec::new());
     if let Some(Value::Object(mine)) = own.map(|d| loro(serde_json::to_value(frame(d)))).transpose()? {
         for (k, v) in mine {
             match v {
                 v if OWN_FIELDS.contains(&k.as_str()) => {
                     all.insert(k, v);
                 }
-                Value::Object(entries) if k == "unknown" => {
-                    parts.insert("unknown", entries.into_iter().filter(|(e, _)| OWN_UNKNOWN.contains(&e.as_str())).collect());
+                Value::Object(entries) if k == UNKNOWN => {
+                    own_unknown = entries.into_iter().filter(|(e, _)| OWN_UNKNOWN.contains(&e.as_str())).collect();
                 }
                 _ => {}
             }
@@ -154,18 +162,23 @@ fn without_bytes(fields: &Fields, own: Option<&Document>, next_id: u64) -> Resul
     }
     for (k, v) in fields {
         let v: Value = loro(serde_json::from_str(v))?;
-        match k.split_once('/').and_then(|(map, e)| Some((*MAPS.iter().find(|m| **m == map)?, e))) {
-            Some((map, e)) => {
-                parts.entry(map).or_default().insert(e.into(), v);
-            }
-            None => {
-                all.insert(k.clone(), v);
-            }
+        match k.split_once('/') {
+            Some((IMAGES, e)) => drop(images.insert(e.into(), v)),
+            _ => others.push((k.clone(), v)),
         }
     }
-    all.extend(parts.into_iter().map(|(k, v)| (k.to_string(), Value::Object(v))));
+    all.extend(parts::join(others));
+    all.insert(IMAGES.into(), Value::Object(images));
+    if let Some(unknown) = all.entry(UNKNOWN).or_insert_with(|| Value::Object(Map::new())).as_object_mut() {
+        unknown.retain(|e, _| !OWN_UNKNOWN.contains(&e.as_str()));
+        unknown.extend(own_unknown);
+    }
+    // Each of two people can delete the artboard the other one keeps.
+    if all.get(ARTBOARDS).is_some_and(|a| a.as_array().is_some_and(Vec::is_empty)) {
+        all.remove(ARTBOARDS);
+    }
     if REQUIRED.iter().any(|k| !all.contains_key(*k)) {
-        let Value::Object(new) = loro(serde_json::to_value(Document::new(1.0, 1.0)))? else {
+        let Value::Object(new) = loro(serde_json::to_value(Document::new(612.0, 792.0)))? else {
             return Err(Error::Loro("a document is an object".into()));
         };
         for (k, v) in new.into_iter().filter(|(k, _)| REQUIRED.contains(&k.as_str())) {
@@ -179,20 +192,19 @@ fn without_bytes(fields: &Fields, own: Option<&Document>, next_id: u64) -> Resul
 
 /// The fields that read. One that does not (written by a newer build, or damaged) is left out as if
 /// nobody had set it, so that it never keeps people out of the room.
-fn readable(mut fields: Fields) -> Fields {
-    if without_bytes(&fields, None, 1).is_ok() {
-        return fields;
-    }
-    fields.retain(|k, v| {
-        let one = Fields::from([(k.clone(), std::mem::take(v))]);
-        let reads = without_bytes(&one, None, 1);
-        if let Err(e) = &reads {
-            log::warn!("co-editing passes over {k}: {e}");
-        }
-        *v = one.into_values().next().unwrap_or_default();
-        reads.is_ok()
-    });
-    fields
+fn readable(fields: Fields) -> Fields {
+    let Err(e) = without_bytes(&fields, None, 1) else { return fields };
+    let mut keys: Vec<&String> = fields.keys().collect();
+    let half = keys.split_off(keys.len() / 2).first().map(|k| k.to_string());
+    let Some(half) = half.filter(|_| fields.len() > 1) else {
+        log::warn!("co-editing passes over {:?}: {e}", fields.keys().next());
+        return Fields::new();
+    };
+    let mut first = fields;
+    let second = first.split_off(&half);
+    let mut all = readable(first);
+    all.extend(readable(second));
+    all
 }
 
 /// An object's id as the room writes it. Another spelling of the same number is no id.
@@ -291,7 +303,10 @@ impl Replica {
     fn write_fields(&self, old: &Fields, new: &Fields) -> Result<bool, Error> {
         let map = self.link.doc().get_map(FIELD);
         let mut wrote = false;
-        for (k, v) in new.iter().filter(|(k, v)| old.get(*k) != Some(v)) {
+        // Others deleted every artboard there was: this person's document still has some, and keeps them.
+        let bare = !self.has_an_artboard(new);
+        let stays = |k: &str| bare && k.starts_with(ARTBOARDS);
+        for (k, v) in new.iter().filter(|(k, v)| old.get(*k) != Some(v) || stays(k)) {
             if is_image(k) {
                 if old.get(k).is_some_and(|old| lost_its_bytes(old, v)) {
                     continue;
@@ -306,6 +321,13 @@ impl Replica {
             wrote = true;
         }
         Ok(wrote)
+    }
+
+    /// Whether the room has an artboard, one of `fields` or another.
+    fn has_an_artboard(&self, fields: &Fields) -> bool {
+        let map = self.link.doc().get_map(FIELD);
+        let is_one = |k: &str| k.strip_prefix(ARTBOARDS).is_some_and(|rest| rest.starts_with('/'));
+        fields.keys().any(|k| is_one(k) && map.get(k).is_some()) || map.keys().any(|k| is_one(k.as_str()))
     }
 
     fn write_tree(&self, old: &Flat, new: &Flat) -> Result<bool, Error> {
@@ -398,7 +420,7 @@ impl Replica {
         let old = self.synced.clone();
         let was = flat(&old)?;
         let tree = self.read_tree(&was, delta.nodes);
-        let shared = self.shared_fields();
+        let shared = if delta.fields.is_empty() { Fields::new() } else { self.shared_fields() };
         let mut new = if delta.fields.is_empty() {
             old.as_ref().clone()
         } else {
@@ -533,6 +555,31 @@ mod tests {
         r.flush(d).expect("flush");
         r.apply(d, []).expect("apply");
         assert_eq!(difference(d, &r.materialize().expect("read")), None);
+    }
+
+    #[test]
+    fn no_entry_keeps_people_out() {
+        let good = fields(&frame(&Document::new(10.0, 10.0)), &mut Media::default()).expect("fields");
+        assert!(good.keys().any(|k| k.matches('/').count() == 3), "a group with a swatch");
+        let keys: BTreeSet<String> =
+            good.keys().cloned().chain(parts::PARTS.iter().map(|(p, _)| p.to_string())).chain(["variables".into()]).collect();
+        for k in &keys {
+            let below = format!("{k}/");
+            let bare: Fields = good.iter().filter(|(g, _)| !g.starts_with(&below)).map(|(g, v)| (g.clone(), v.clone())).collect();
+            for v in
+                ["null", "5", "\"x\"", "[]", "[1]", "[\"x\"]", "{}", "{\"x\":1}", "{\"name\":5}", r#"{"name":"x","swatches":5}"#, r#"{"datasets":5}"#]
+            {
+                for mut room in [good.clone(), bare.clone()] {
+                    room.insert(k.clone(), v.into());
+                    let room = readable(room);
+                    assert_eq!(without_bytes(&room, None, 1).map(drop), Ok(()), "{k} = {v}");
+                    // An earlier document takes in the entry without those below it.
+                    let mut step = bare.clone();
+                    step.extend(room.get_key_value(k).map(|(k, v)| (k.clone(), v.clone())));
+                    assert_eq!(without_bytes(&step, None, 1).map(drop), Ok(()), "{k} = {v} in an earlier document");
+                }
+            }
+        }
     }
 
     #[test]

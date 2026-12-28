@@ -1344,6 +1344,16 @@ impl Session {
         drop(realm);
     }
 
+    /// Runs `f` with the working copy of the documents that the running script has aside between its
+    /// slices: empty with none running.
+    pub(crate) fn with_script_documents(&mut self, f: impl FnOnce(&mut Session, &mut [DocState])) {
+        let mut docs = self.script_key.as_ref().and_then(|key| with_job(key, |job| std::mem::take(&mut job.world.docs))).unwrap_or_default();
+        f(self, &mut docs);
+        if let Some(key) = &self.script_key {
+            with_job(key, |job| job.world.docs = docs);
+        }
+    }
+
     /// The end of `job`: its engine gets its realm back, with a run that was stopped where it was
     /// ended, unless the run ended with an internal error, which drops the engine.
     fn end_job(&self, job: Job, internal: bool) {
