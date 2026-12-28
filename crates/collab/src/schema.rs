@@ -25,7 +25,13 @@
 //! once never use one id for two objects.
 
 /// The CRDT schema version. A room written with another number is not opened.
-pub const SCHEMA: u32 = 2;
+///
+/// It also rises when `vectorcraft_doc::FORMAT_VERSION` gives a stored value another meaning,
+/// because only the opening of a file migrates one. Schema 3 is format 4, in which a Pucker &
+/// Bloat amount bends a path twice as far as before.
+pub const SCHEMA: u32 = 3;
+
+const _: () = assert!(vectorcraft_doc::FORMAT_VERSION == 4, "does a value in a room mean something else now? Then SCHEMA rises too");
 
 pub(crate) const META: &str = "meta";
 pub(crate) const SCHEMA_KEY: &str = "schema";

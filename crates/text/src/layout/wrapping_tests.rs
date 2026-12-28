@@ -27,6 +27,7 @@ fn synthetic_glyphs(specs: &[(usize, usize, f64, char)]) -> Vec<SGlyph> {
             sx: 1.0,
             sy: 1.0,
             spacing_em: face.units_per_em(),
+            spacing: 0.0,
             bshift: 0.0,
             rotation: 0.0,
             ascent: 8.0,
@@ -47,6 +48,7 @@ fn synthetic_glyphs(specs: &[(usize, usize, f64, char)]) -> Vec<SGlyph> {
             level: unicode_bidi::Level::ltr(),
             no_break: false,
             vertical_roman: false,
+            upright: false,
             cursive: false,
             hyphen_language: crate::hyphen::Language::English,
         })
@@ -75,6 +77,12 @@ fn indic_hyphenation_reaches_both_composers_without_splitting_marks() {
         ("ml", "കി"),
         ("or", "କି"),
         ("as", "কি"),
+        ("sa", "कि"),
+        ("ne", "कि"),
+        ("kok", "कि"),
+        ("mai", "कि"),
+        ("bho", "कि"),
+        ("ks-Deva", "कि"),
     ] {
         let text = syllable.repeat(8);
         // Deliberately subdivide each grapheme, as a fallback font may do. Marks are word
@@ -147,8 +155,7 @@ fn composition_trim_stays_along_the_line_when_a_character_rotates() {
                 default: style.clone(),
                 opts: &opts,
                 vertical: false,
-                system_layout: false,
-                fractional_widths: true,
+                whole_widths: None,
                 upright_cluster: None,
                 tcy_block: None,
                 out: TextLayout::default(),
@@ -249,45 +256,46 @@ fn greedy_wrap_keeps_an_oversized_cluster_after_a_line_start_atomic() {
     assert_eq!(glyphs.get(second_end).map(|g| g.byte), Some(8));
 }
 
+/// An Arabic word longer than its line breaks between two letters, each kept with its mark, where
+/// the line's end falls inside a letter. Needs a font with Arabic (skipped without one).
 #[test]
 fn narrow_arabic_area_wrap_keeps_base_and_mark_together_when_supported() {
     let db = FontDb::global();
     let Some(face) = db.face_covering('ب').filter(|face| face.covers('َ')) else {
-        // Arabic integration coverage depends on an installed font; synthetic tests above are
-        // the font-independent regression oracle.
+        assert!(std::env::var("CRAFT_FONTS_REQUIRED").as_deref() != Ok("1"), "Noto Sans Arabic is required");
+        eprintln!("SKIPPED: narrow_arabic_area_wrap_keeps_base_and_mark_together_when_supported; no font covers Arabic");
         return;
     };
-    let text = "بَت";
+    let text = &"بَ".repeat(30);
     let style = CharStyle { font_family: face.family.clone(), font_style: face.style.clone(), size: 20.0, ..CharStyle::default() };
     let bidi = para_bidi(text, None);
     let levels = bidi.as_ref().map_or(&[][..], |info| &info.levels);
     let mut shaped = Vec::new();
     shape_range(db, text, 0..text.len(), &[(0..text.len(), &style)], &[], &OtFeatures::default(), levels, &mut shaped);
-    let first = shaped.first().expect("the text shapes to glyphs");
-    let first_end = shaped.iter().take_while(|g| g.byte == first.byte).count();
-    assert_eq!(first.byte, 0, "{}: the first cluster starts the text: {shaped:?}", face.family);
-    assert!(first_end >= 2 && first_end < shaped.len(), "{}: the base and its mark are one cluster of two glyphs: {shaped:?}", face.family);
-    // Pick a narrow width that fits glyphs before one positive-advance glyph but not that next
-    // glyph. This ensures the old per-glyph loop would have returned inside the first cluster.
-    let mut prefix = shaped.first().map_or(0.0, |g| g.adv);
-    let width = (1..first_end).find_map(|k| {
-        let advance = shaped.get(k)?.adv;
-        if prefix > EPS && advance > EPS {
-            Some(prefix)
-        } else {
-            prefix += advance;
-            None
-        }
+    // Each letter's first byte, how many glyphs draw it with its mark, and their advance.
+    let letters: Vec<(usize, usize, f64)> =
+        shaped.chunk_by(|a, b| a.byte == b.byte).map(|c| (c[0].byte, c.len(), c.iter().map(|g| g.adv).sum())).collect();
+    assert_eq!(letters.len(), 30, "{}: a letter and its mark are one cluster: {letters:?}", face.family);
+    assert!(letters.iter().all(|&(_, glyphs, _)| glyphs >= 2), "{}: a letter and its mark are two glyphs: {letters:?}", face.family);
+    // A line that ends in the middle of the letter that takes the word past 60 points.
+    let mut width = 0.0;
+    let cut = letters.iter().position(|&(_, _, advance)| {
+        width += advance;
+        width > 60.0
     });
-    // A face whose mark has no advance gives no width that splits the cluster.
-    let Some(width) = width else { return };
+    let cut = cut.expect("the word is wider than 60 points");
+    let (cut_byte, _, cut_advance) = letters[cut];
+    width -= cut_advance / 2.0;
 
-    let mut object = TextObject::point(Point::ZERO, text, style);
+    let mut object = TextObject::point(Point::ZERO, text.as_str(), style);
     object.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, width, 100.0).to_path(0.1)) };
     let result = layout_with(db, &object, &LayoutOptions::default());
 
-    let next_cluster_byte = shaped.get(first_end).map(|g| g.byte);
-    assert_eq!(result.lines.first().map(|line| line.end), next_cluster_byte);
+    assert_eq!(result.lines.first().map(|line| line.end), Some(cut_byte), "{letters:?}");
+    // No glyph of the letter that is cut stays on the first line, its mark included.
+    let last = result.glyphs.iter().filter(|g| g.line == 0).map(|g| g.byte).max();
+    let next = result.glyphs.iter().filter(|g| g.line > 0).map(|g| g.byte).min();
+    assert_eq!((last, next), (Some(letters[cut - 1].0), Some(cut_byte)));
 }
 
 /// No Break keeps the marked characters on one line, including across a space, and moves a
@@ -531,6 +539,12 @@ fn kinsoku_shori_type_counts_the_gaps_that_close() {
         break_line(tall, &glyphs, 0, 50.0, &[], 36.0, 0.0, None, Burasagari::None, Kinsoku::Hard, ty, false, false, &[], None).0
     };
     assert_eq!(tall_end(PushInFirst), 4, "Vertical Scale does not widen the gaps: 五 is pushed out with 」");
+    // Standing upright in a column, they close by a tenth of the em at the Vertical Scale: 10 pt.
+    let column_end = |ty: KinsokuShoriType| {
+        break_line(tall, &glyphs, 0, 50.0, &[], 36.0, 0.0, None, Burasagari::None, Kinsoku::Hard, ty, false, true, &[], None).0
+    };
+    assert_eq!(column_end(PushInFirst), 6, "」 is pushed in");
+    assert_eq!(column_end(PushOutOnly), 4);
 
     // No gap closes inside a shaped cluster. 二 is two glyphs here, so the line has five gaps to
     // close by 5 pt, short of the 6 pt it overflows by.
@@ -543,6 +557,34 @@ fn kinsoku_shori_type_counts_the_gaps_that_close() {
     };
     assert_eq!(split_end(54.0), 5, "五 is pushed out with 」");
     assert_eq!(split_end(55.0), 7, "five gaps close by 5 pt: 」 is pushed in");
+}
+
+/// The half and quarter ems Mojikumi takes off punctuation are of the em along the line: at the
+/// Horizontal Scale in a row, and at the Vertical Scale for a mark standing upright in a column.
+#[test]
+fn mojikumi_halves_the_em_along_the_line() {
+    let mut glyphs = full_width("」「・");
+    for g in &mut glyphs {
+        // A glyph an em wide, standing for the font's vertical form of the mark.
+        let em = g.face.units_per_em();
+        g.gid = (1..5000).find(|&gid| (g.face.advance(gid) - em).abs() <= em * 0.1).expect("a full-width glyph");
+        g.sy = g.sx * 2.0;
+    }
+    for (vertical, em) in [(false, 10.0), (true, 20.0)] {
+        let half = |i: usize, kind| super::vertical::punct_half(&glyphs[i], kind, vertical).expect("full-width punctuation");
+        let quarter = super::vertical::dot_quarter(&glyphs[2], vertical).expect("a full-width dot");
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        assert!(near(half(0, Punct::Closing), em * 0.5) && near(half(1, Punct::Opening), em * 0.5), "vertical {vertical}");
+        assert!(near(quarter, em * 0.25), "vertical {vertical}: {quarter}");
+        let mut halved = glyphs.clone();
+        assert_eq!(super::vertical::halve_punctuation(&mut halved, vertical), [true, false, true]);
+        for g in &halved {
+            assert!(near(g.adv, 10.0 - em * 0.5), "vertical {vertical}, {}: {}", g.ch, g.adv);
+        }
+        let mut shared = glyphs.clone();
+        assert_eq!(super::vertical::compress_punctuation(&mut shared, vertical), [true, false, false]);
+        assert!(near(shared[0].adv, 10.0 - em * 0.5), "」 before 「 loses its half: {}", shared[0].adv);
+    }
 }
 
 /// A zero-width joiner between two CJK characters takes no gap of its own: the layout closes the
@@ -1586,6 +1628,164 @@ fn shaped_composition_searches_share_the_frame_budget() {
     assert_eq!(compose(&three), None, "the budget ran out");
     assert_eq!(three.search.left(), (0, 0));
     assert_eq!(three.steps_left.get(), breaking::MAX_TOTAL_STEPS, "the layout's own steps");
+}
+
+/// The lines a file laid `text` out in, ending before the bytes `ends`, checked in `frame` around
+/// `wrap`: 10 pt characters on lines 12 pt apart, each as `set` changes it.
+fn checked_source(
+    text: &str,
+    ends: &[usize],
+    (frame, wrap): (Rect, &[vectorcraft_doc::WrapShape]),
+    para: &ParaStyle,
+    share: Option<fn(&SGlyph) -> f64>,
+    set: impl Fn(&mut SGlyph),
+) -> Option<Vec<(usize, bool)>> {
+    let mut glyphs = full_width(text);
+    for g in &mut glyphs {
+        g.leading = 12.0;
+        set(g);
+    }
+    // A word space may close by 2 pt.
+    let flex: Vec<Flex> = glyphs.iter().map(|g| Flex { word: (0.0, if g.ch == ' ' { 2.0 } else { 0.0 }), ..Flex::default() }).collect();
+    let regions = region::Region::cells(&frame.to_path(0.1), &LayoutOptions::default(), wrap);
+    let lines = vectorcraft_doc::SourceLines { ends: ends.to_vec(), hyphens: vec![], inputs: 0 };
+    let pen = source_pen(&regions);
+    flow::source_breaks(&lines, &(0..text.len()), 0, &glyphs, &[], &flex, share, para, &pen)
+}
+
+fn source_pen(regions: &[region::Region]) -> breaking::Pen<'_> {
+    breaking::Pen {
+        regions: Some(regions),
+        ri: 0,
+        prev: None,
+        pending: 0.0,
+        fb: FirstBaseline::Ascent,
+        fb_min: 0.0,
+        queued: vec![],
+        above: Default::default(),
+        model: LeadingModel::default(),
+        next_top: None,
+        no_room_for: f64::INFINITY,
+        steps_left: std::rc::Rc::new(std::cell::Cell::new(breaking::MAX_TOTAL_STEPS)),
+        search: Default::default(),
+    }
+}
+
+/// A file's line is measured as it is set: a justified one with its word spaces closed to their
+/// Minimum, but not the paragraph's last, and a centred or right-aligned one without the tracking
+/// after its last character.
+#[test]
+fn a_files_line_is_measured_as_it_is_set() {
+    let room = |w: f64| (Rect::new(0.0, 0.0, w, 100.0), &[][..]);
+    let justify = |justify| ParaStyle { justify, ..ParaStyle::default() };
+    // `A B C` is 50 pt wide, and 46 pt with its spaces closed.
+    let spaced = |w, j| checked_source("A B C D", &[6, 7], room(w), &justify(j), None, |_| ()).is_some();
+    for j in [Justify::JustifyLeft, Justify::JustifyCenter, Justify::JustifyRight, Justify::JustifyAll] {
+        assert!(spaced(47.0, j), "{j:?}");
+        assert!(!spaced(45.0, j), "{j:?}: past the Minimum");
+    }
+    assert!(!spaced(47.0, Justify::Left));
+    // The last line, `C D E`, isn't justified unless every line is.
+    let last = |j| checked_source("A B C D E", &[4, 9], room(47.0), &justify(j), None, |_| ()).is_some();
+    assert!(!last(Justify::JustifyLeft) && last(Justify::JustifyAll));
+    // Each character 11 pt wide with 1 pt of tracking: `AB` is drawn 21 pt wide.
+    let tracked = |j| {
+        let set = |g: &mut SGlyph| (g.adv, g.tracking) = (11.0, 1.0);
+        checked_source("AB CD", &[3, 5], room(21.2), &justify(j), None, set).is_some()
+    };
+    assert!(tracked(Justify::Center) && tracked(Justify::Right));
+    assert!(!tracked(Justify::Left));
+    // The half of an opening bracket that starts a line goes before a tab is measured: the tab
+    // grows by it, and the line ends as far right as without it.
+    let bracket = |text: &str, ends: &[usize], w| {
+        let tab = vectorcraft_doc::TabStop { position: 36.0, align: Default::default(), leader: String::new(), align_on: '.' };
+        let para = ParaStyle { mojikumi: Mojikumi::GyomatsuYakumonoHankaku, tabs: vec![tab], ..ParaStyle::default() };
+        // Only a bracket whose glyph is an em wide in its font has a half to take off.
+        let set = |g: &mut SGlyph| {
+            let em = g.face.units_per_em();
+            g.gid = (0..5000).find(|&gid| (g.face.advance(gid) - em).abs() <= em * 0.05).expect("a glyph an em wide in the bundled font");
+        };
+        checked_source(text, ends, room(w), &para, None, set).is_some()
+    };
+    // `「一二三四` is 45 pt wide, and `「一二` with a tab and `三四` after it 56 pt.
+    assert!(bracket("「一二三四 五", &[16, 19], 45.0));
+    assert!(bracket("「一二\t三四 五", &[17, 20], 56.0));
+    assert!(!bracket("「一二\t三四 五", &[17, 20], 54.0));
+    // Justification scales no mark that hangs past the line's end: `A B` closes from 21 to 18.9 pt.
+    let scaled = |w| {
+        let para = ParaStyle { burasagari: Burasagari::Forced, ..justify(Justify::JustifyLeft) };
+        let text = "A B。C";
+        let mut glyphs = full_width(text);
+        for (g, adv) in glyphs.iter_mut().zip([10.0, 1.0, 10.0, 20.0, 10.0]) {
+            (g.adv, g.leading) = (adv, 12.0);
+        }
+        let flex: Vec<Flex> = glyphs.iter().map(|g| Flex { glyph: (0.0, g.adv / 10.0), ..Flex::default() }).collect();
+        let regions = region::Region::cells(&Rect::new(0.0, 0.0, w, 100.0).to_path(0.1), &LayoutOptions::default(), &[]);
+        let lines = vectorcraft_doc::SourceLines { ends: vec![6, 7], hyphens: vec![], inputs: 0 };
+        flow::source_breaks(&lines, &(0..text.len()), 0, &glyphs, &[], &flex, None, &para, &source_pen(&regions)).is_some()
+    };
+    assert!(scaled(19.0) && !scaled(17.0));
+}
+
+/// What hangs outside the frame takes none of a file's line's room: a full stop burasagari hangs,
+/// and the punctuation Roman Hanging Punctuation does.
+#[test]
+fn a_files_line_leaves_out_what_hangs() {
+    let room = (Rect::new(0.0, 0.0, 20.0, 100.0), &[][..]);
+    for (burasagari, kept) in [(Burasagari::None, false), (Burasagari::Standard, true), (Burasagari::Forced, true)] {
+        let para = ParaStyle { burasagari, ..ParaStyle::default() };
+        assert_eq!(checked_source("一二。三四", &[9, 15], room, &para, None, |_| ()).is_some(), kept, "{burasagari:?}");
+    }
+    let para = ParaStyle::default();
+    for (share, kept) in [(None, false), (Some(breaking::roman_share as fn(&SGlyph) -> f64), true)] {
+        assert_eq!(checked_source("AB. CD", &[4, 6], room, &para, share, |_| ()).is_some(), kept);
+    }
+}
+
+/// The line after a forced break starts below it, not in the room an object leaves beside it.
+#[test]
+fn a_files_line_after_a_forced_break_is_measured_below_it() {
+    // 60 pt left of the object and 20 pt right of it on the first line, 100 pt on the second.
+    let object = vectorcraft_doc::WrapShape {
+        path: craft_geom::PathData::from_bezpath(&Rect::new(60.0, 0.0, 80.0, 9.0).to_path(0.1)),
+        member_ends: vec![],
+        wrap: vectorcraft_doc::TextWrap { offset: 0.0, ..Default::default() },
+    };
+    let frame = (Rect::new(0.0, 0.0, 100.0, 100.0), &[object][..]);
+    let para = ParaStyle::default();
+    assert!(checked_source("AB\u{2028}C DEFG", &[5, 11], frame, &para, None, |_| ()).is_some());
+    // A line that only wraps goes on beside the object, where its first word fits.
+    assert!(checked_source("AB CD C DEFG", &[6, 12], frame, &para, None, |_| ()).is_none());
+}
+
+/// Checking a file's lines takes its baseline steps from a budget of its own: the layout's and the
+/// composer's search keep theirs, whether the lines suit the frame or not.
+#[test]
+fn checking_a_files_lines_leaves_the_layouts_steps() {
+    // 20 pt wide down to 40 pt, and 50 pt wide below: the first line steps down to its room.
+    let frame = BezPath::from_vec(vec![
+        PathEl::MoveTo((0.0, 0.0).into()),
+        PathEl::LineTo((20.0, 0.0).into()),
+        PathEl::LineTo((20.0, 40.0).into()),
+        PathEl::LineTo((50.0, 40.0).into()),
+        PathEl::LineTo((50.0, 120.0).into()),
+        PathEl::LineTo((0.0, 120.0).into()),
+        PathEl::ClosePath,
+    ]);
+    let regions = region::Region::cells(&frame, &LayoutOptions::default(), &[]);
+    let glyphs = full_width("ABCD EFGH");
+    let para = ParaStyle::default();
+    for ends in [vec![5, 9], vec![2, 9]] {
+        let lines = vectorcraft_doc::SourceLines { ends, hyphens: vec![], inputs: 0 };
+        let check = |pen: &breaking::Pen<'_>| flow::source_breaks(&lines, &(0..9), 0, &glyphs, &[], &[], None, &para, pen);
+        let pen = source_pen(&regions);
+        let search = pen.search.left();
+        let found = super::shaped::Budget::check_source(&pen, check);
+        assert_eq!((pen.steps_left.get(), pen.search.left()), (breaking::MAX_TOTAL_STEPS, search));
+        // Without a budget of its own, it takes the layout's.
+        assert_eq!(check(&pen), found);
+        assert!(pen.steps_left.get() < breaking::MAX_TOTAL_STEPS);
+    }
 }
 
 /// The every-line composer places a line where its first word fits, and measures that word by the

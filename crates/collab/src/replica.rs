@@ -122,6 +122,11 @@ fn fields(frame: &Document, media: &mut Media) -> Result<Fields, Error> {
 /// A document of these fields, with no objects, and with what each person keeps from `own`.
 fn from_fields(fields: &Fields, own: Option<&Document>, next_id: u64, media: &mut Media) -> Result<Document, Error> {
     let mut d = without_bytes(fields, own, next_id)?;
+    if let Some(own) = own {
+        // Not saved, but the copies of a document carry them.
+        d.link_given = own.link_given.clone();
+        d.unresolved_fonts = own.unresolved_fonts.clone();
+    }
     for (key, blob) in &mut d.images {
         if let Some(entry) = fields.get(&format!("{IMAGES}/{key}")) {
             media.give(blob, &loro(serde_json::from_str(entry))?);

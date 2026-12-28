@@ -376,11 +376,11 @@ fn random_work_ends_the_same_for_everyone() {
         }
         sync(&mut p);
         for _ in 0..12 {
-            for who in 0..3 {
+            for person in &mut p {
                 for _ in 0..r.below(3) {
                     let ids: Vec<u64> = {
                         let mut ids = Vec::new();
-                        p[who].d().visit_stored(|n, _| ids.push(n.id.0));
+                        person.d().visit_stored(|n, _| ids.push(n.id.0));
                         ids
                     };
                     let pick = ids[r.below(ids.len())];
@@ -396,8 +396,8 @@ fn random_work_ends_the_same_for_everyone() {
                         _ => ("layer.new", json!({})),
                     };
                     // A step may not apply to what is selected; it then changes nothing.
-                    let _ = p[who].s.execute("select.set", &json!({"ids": [pick, other]}));
-                    done += usize::from(p[who].s.execute(id, &params).is_ok());
+                    let _ = person.s.execute("select.set", &json!({"ids": [pick, other]}));
+                    done += usize::from(person.s.execute(id, &params).is_ok());
                 }
             }
             sync(&mut p);
@@ -664,4 +664,27 @@ fn random_work_with_late_updates_ends_the_same_for_everyone() {
         sync(&mut p);
     }
     assert!(done > 20 * usize::try_from(seeds).expect("a count"), "only {done} steps did something");
+}
+
+#[test]
+fn a_room_of_the_schema_before_is_not_opened() {
+    let p = room(1, |_| {});
+    let link = Link::new();
+    link.import(&p[0].link.snapshot().expect("snapshot")).expect("import");
+    // Its Pucker & Bloat amounts would draw twice as strong.
+    link.doc().get_map("meta").insert("schema", 2).expect("writes");
+    link.doc().commit();
+    let refused = Session::new().collab_join(link, "Room").expect_err("another schema").to_string();
+    assert!(refused.contains("schema 2"), "{refused}");
+}
+
+#[test]
+fn a_closed_document_of_a_room_is_not_reopened_without_its_room() {
+    let mut p = room(2, |_| {});
+    let s = &mut p[1].s;
+    s.execute("file.new", &json!({"name": "Own"})).expect("a document");
+    s.keep_closed(None, |s| s.execute("file.close", &json!({"index": 1}))).expect("closes");
+    s.keep_closed(None, |s| s.execute("file.close", &json!({"index": 0}))).expect("closes");
+    let listed: Vec<_> = s.closed_documents().iter().map(|c| c.title()).collect();
+    assert_eq!(listed, ["Own"]);
 }

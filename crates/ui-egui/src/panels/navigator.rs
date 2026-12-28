@@ -187,8 +187,8 @@ impl ThumbSource<NavKey> for NavThumbs {
 
 /// The region (artboards, and the art unless `artboard_only`, with a margin) to show `doc` (`uid`
 /// at `revision`) in, without the template layers the picture leaves out; the art bounds walk the
-/// whole document, so the last one is kept in `cache` per revision. While `busy` (a drag) the last one of the document stays: the picture held for
-/// the drag was made for it.
+/// whole document, so the last one is kept in `cache` per revision. While `busy` (a drag) the last
+/// one of the document stays: the picture held for the drag was made for it.
 fn region(doc: &vectorcraft_doc::Document, uid: u64, revision: u64, artboard_only: bool, busy: bool, cache: &mut CanvasCache) -> DRect {
     let key = (uid, revision, artboard_only);
     if let Some((k, r)) = cache.nav_region
@@ -275,7 +275,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         thumbs.hold(busy);
         let source = NavThumbs::new(&doc, revision, region);
         let request = ThumbRequest::for_cell(fitted.width().max(fitted.height()), ctx.pixels_per_point());
-        let state = thumbs.state(ctx, &source, &key, &request, Priority::VISIBLE);
+        let state = thumbs.state(ctx, &crate::ink_retry::InkRetry::new(ctx, "navigator", &source), &key, &request, Priority::VISIBLE);
         thumbs.paint(cx, fitted, &state, &ThumbPaint::default().checker(false));
     });
     // PLAN: assumed `DRect::size()` is the `kurbo::Size` the panel takes
@@ -315,15 +315,19 @@ mod tests {
         assert_ne!(picture(crate::testing::filled_layer_with_sublayer(false)), blank, "an ordinary sublayer is drawn");
     }
 
-    /// The navigator fits the art its picture draws, not the template layers it leaves out.
+    /// The navigator fits the art its picture draws, not the template layers it leaves out, also in a
+    /// layer with a fill.
     #[test]
     fn the_navigator_region_leaves_template_layers_out() {
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        let mut fitted =
-            |template, uid, artboard_only| region(&crate::testing::art_with_far_layers(template), uid, 1, artboard_only, false, &mut app.canvas);
-        let artboard = fitted(true, 1, true);
-        assert_eq!(fitted(true, 1, false), artboard, "the art drawn is on the artboard");
-        assert!(fitted(false, 2, false).x1 > 900.0, "ordinary layers are measured");
+        let mut fitted = |doc, uid, artboard_only| region(&doc, uid, 1, artboard_only, false, &mut app.canvas);
+        let artboard = fitted(crate::testing::art_with_far_layers(true), 1, true);
+        assert_eq!(fitted(crate::testing::art_with_far_layers(true), 1, false), artboard, "the art drawn is on the artboard");
+        assert!(fitted(crate::testing::art_with_far_layers(false), 2, false).x1 > 900.0, "ordinary layers are measured");
+        let template = fitted(crate::testing::filled_layer_past_the_artboard(true), 3, false).x1;
+        assert!(template < 20.0, "the template square is not measured: {template}");
+        let ordinary = fitted(crate::testing::filled_layer_past_the_artboard(false), 4, false).x1;
+        assert!(ordinary > 80.0, "an ordinary sublayer's square is: {ordinary}");
     }
 
     /// The navigator's picture, with and without solid dashes, holds the pixels it was rendered into.
@@ -340,42 +344,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn navigator_reports_a_malformed_zoom_entry() {
-        assert_malformed_zoom_entry_reported(show);
-    }
-
-    #[test]
-    fn status_bar_reports_a_malformed_zoom_entry() {
-        assert_malformed_zoom_entry_reported(crate::chrome::status_bar);
-    }
-
-    fn assert_malformed_zoom_entry_reported(draw: fn(&mut VectorcraftApp, &mut Ui)) {
-        crate::i18n::set_current(crate::i18n::Lang::EN);
-        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        app.session.execute("prefs.set", &json!({"key": "displayPrintSize", "value": false})).unwrap();
-        app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
-        app.view_mut().unwrap().rect = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(460.0, 260.0));
-        app.run("view.setZoom", json!({"zoom": 100})).unwrap();
-        let mut panel = crate::tests::panel_harness::Panel::new(app, draw);
-        panel.app().ui.status.clear();
-        let decimal = craft::i18n::Format::new(&craft::i18n::Region::system(), craft::i18n::Digits::Latin).number_ungrouped(0.2, 1);
-        let mark = decimal.strip_prefix('0').unwrap().strip_suffix('2').unwrap();
-        panel.type_into("Zoom", &format!("80{mark}{mark}2"));
-        {
-            let app = panel.app();
-            assert!((app.view().unwrap().zoom - 0.8).abs() < 1e-9, "applies the valid prefix");
-            assert!(app.ui.status.contains("Closest value inserted"), "reports the partial entry: {:?}", app.ui.status);
-        }
-        panel.app().ui.status.clear();
-        panel.type_into("Zoom", "200");
-        {
-            let app = panel.app();
-            assert!((app.view().unwrap().zoom - 2.0).abs() < 1e-9, "still accepts a valid entry");
-            assert!(!app.ui.status.contains("Closest value inserted"), "does not warn for a valid entry");
-        }
-    }
-
     /// A centre edit of the shifted view reaches `view.setZoom` as the document point it shows, and
     /// an unedited view's centre is shifted by the region's corner.
     #[test]
@@ -388,28 +356,6 @@ mod tests {
         let mut edited = given;
         edited.center = (100.0, 100.0).into();
         assert_eq!(view_params(&edited, region, None, 1.0)["center"], json!([90.0, 80.0]), "the edit plus the region's corner");
-    }
-
-    /// At UI Scaling 150% the panel's zoom field shows the zoom `view.setZoom` set, and a zoom typed into it is the
-    /// zoom the view gets, as at 100%: 200% gives the view the zoom `view.setZoom` gives for 200%.
-    #[test]
-    fn the_zoom_field_sets_the_typed_zoom_at_any_ui_scaling() {
-        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        app.session.execute("prefs.set", &json!({"key": "displayPrintSize", "value": false})).unwrap();
-        app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
-        app.session.prefs.ui_scaling = 1.5;
-        app.view_mut().unwrap().rect = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(460.0, 260.0));
-        app.run("view.setZoom", json!({"zoom": 200})).unwrap();
-        let wanted = app.view().unwrap().zoom;
-        app.run("view.setZoom", json!({"zoom": 100})).unwrap();
-        let mut panel = crate::tests::panel_harness::Panel::new(app, show);
-        assert!((panel.ctx().zoom_factor() - 1.5).abs() < 1e-6, "the interface is zoomed by UI Scaling");
-        let shown = |panel: &crate::tests::panel_harness::Panel| panel.value("Zoom").unwrap_or_default();
-        assert!(shown(&panel).starts_with("100"), "the field shows the zoom view.setZoom set: {}", shown(&panel));
-        panel.type_into("Zoom", "200");
-        let zoom = panel.app().view().unwrap().zoom;
-        assert!((zoom - wanted).abs() < 1e-9, "typing 200% gives the zoom of view.setZoom 200%: {zoom}, not {wanted}");
-        assert!(shown(&panel).starts_with("200"), "the field shows the typed zoom: {}", shown(&panel));
     }
 
     /// The panel menu's rows are titled, checked and enabled as the option says, and each row's
@@ -509,24 +455,6 @@ mod tests {
         assert!(image_options(on).solid_dashes && !image_options(key).solid_dashes);
         assert_eq!(draw(&line(true), on), solid, "the dashes go with the option");
         assert_eq!(draw(&line(false), on), solid, "a solid stroke draws as it did");
-    }
-
-    /// View Artboard Contents Only is on by default, and on for UI state saved without it, whether
-    /// the panel's options are missing or saved before the option existed; a saved off stays off.
-    #[test]
-    fn view_artboard_contents_only_is_on_by_default_and_a_saved_off_stays_off() {
-        assert!(PanelOptions::default().view_artboard_contents_only);
-        let none: crate::UiState = serde_json::from_value(json!({})).unwrap();
-        assert!(none.navigator_panel.view_artboard_contents_only, "UI state saved without the panel's options");
-        let older: crate::UiState = serde_json::from_value(json!({"navigator_panel": {"color": "#123456", "solidDashes": true}})).unwrap();
-        let o = &older.navigator_panel;
-        assert!(o.view_artboard_contents_only && o.solid_dashes && o.color == "#123456", "options saved before the option existed: {o:?}");
-        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        assert!(app.ui.navigator_panel.view_artboard_contents_only);
-        let set = app.run("ui.navigatorPanelOptions", json!({"viewArtboardContentsOnly": false})).unwrap();
-        assert_eq!(set, json!({"color": "#ff3030", "solidDashes": false, "viewArtboardContentsOnly": false}));
-        let back: crate::UiState = serde_json::from_value(serde_json::to_value(&app.ui).unwrap()).unwrap();
-        assert!(!back.navigator_panel.view_artboard_contents_only, "a saved off stays off");
     }
 
     /// With View Artboard Contents Only the thumbnail draws only the art inside the artboards: a

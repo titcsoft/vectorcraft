@@ -16,7 +16,7 @@ use vectorcraft_doc::text::CompositeClasses;
 use vectorcraft_doc::{CharClass, CharStyle, CompositeClass, CompositeFont, CompositePart, Digits, TextObject, TextRun};
 
 use super::face::FALLBACK_FAMILY;
-use super::{Arc, FontDb, FontFace, FontMatch};
+use super::{Arc, FontDb, FontFace, FontMatch, FontWait};
 
 /// A face [`FontDb::resolve`] found and how it matched.
 type Resolved = Option<(Arc<FontFace>, FontMatch)>;
@@ -60,10 +60,12 @@ static NEXT_LOAN: AtomicU64 = AtomicU64::new(1);
 
 /// Run `f` on a thread with a deep stack ([`vectorcraft_doc::depth::with_deep_stack`]), with the
 /// composite fonts the guards of this thread lend lent there too: a file read under a guard is
-/// measured in the same fonts on that thread.
+/// measured in the same fonts on that thread. This thread's [`FontWait`] is in effect there.
 pub fn with_deep_stack<T: Send>(f: impl Fn() -> T + Sync) -> T {
     let loans = LENT.try_with(|l| l.borrow().clone()).unwrap_or_default();
+    let wait = FontWait::current();
     vectorcraft_doc::depth::with_deep_stack(|| {
+        let _wait = wait.clone().enter();
         let _lent: Vec<LentCompositeFonts> = loans.iter().map(LentCompositeFonts::again).collect();
         f()
     })
@@ -164,8 +166,25 @@ impl FontDb {
         map.get(&name.to_lowercase()).cloned()
     }
 
+    /// The names of the composite fonts [`FontDb::composite_font`] finds on this thread, sorted:
+    /// those the latest guard of this thread lends, else those the database holds.
+    pub(super) fn composite_names_in_use(&self) -> Vec<String> {
+        if !self.lends() {
+            return self.composite_font_names();
+        }
+        let mut v: Vec<String> = LENT
+            .try_with(|l| {
+                let loans = l.borrow();
+                let latest = loans.iter().rev().find(|loan| loan.db == self.id);
+                latest.into_iter().flat_map(|loan| loan.fonts.values()).map(|f| f.name.clone()).collect()
+            })
+            .unwrap_or_default();
+        v.sort_by_key(|n| n.to_lowercase());
+        v
+    }
+
     /// Whether a guard of this thread lends composite fonts of this database.
-    fn lends(&self) -> bool {
+    pub(super) fn lends(&self) -> bool {
         LENT.try_with(|l| l.borrow().iter().any(|loan| loan.db == self.id)).unwrap_or(false)
     }
 

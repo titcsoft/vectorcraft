@@ -39,8 +39,9 @@ pub fn owns_members_appearance(n: &Node) -> bool {
 impl Document {
     /// Is everything but the layers the same in `other`, as the next version of the document after
     /// an edit of its art? The id counter and the caches are left out, and art outside the layers
-    /// (symbols, patterns, graph designs) compares by identity, which an edit keeps for what it
-    /// doesn't change: quick for every frame of an animation.
+    /// (symbols, patterns, graph designs, the art given to placed files by [`Self::set_placed_art`])
+    /// compares by identity, which an edit keeps for what it doesn't change: quick for every frame of
+    /// an animation.
     pub fn same_outside_layers(&self, other: &Self) -> bool {
         let same_art = |a: &[Arc<Node>], b: &[Arc<Node>]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| Arc::ptr_eq(a, b));
         let same_pattern = |a: &PatternDef, b: &PatternDef| {
@@ -113,15 +114,20 @@ impl Document {
             connectors,
             retired_artboard_id: _,
             type_measured: _,
+            unresolved_fonts: _,
             plugins_evaluated: _,
             opened_artboard: _,
             units_from_file: _,
             index: _,
             checked_templates: _,
             guide_cache: _,
+            open_fill_cache: _,
+            open_fills_hidden: _,
             inline_cycles: _,
             mounted_art: _,
+            link_given: _,
             prepared_placed: _,
+            editable_read: _,
             placed_preview_keys: _,
             placed_preview_read_limit: _,
             image_preview_read_limit: _,
@@ -208,6 +214,7 @@ impl Document {
             && *dimensions == other.dimensions
             && *svg_size_in_points == other.svg_size_in_points
             && *connectors == other.connectors
+            && self.same_replaced_placed_art(other)
     }
 
     /// The retained ID for this node while its name or custom ID still yields `base`.
@@ -365,15 +372,20 @@ impl Document {
             connectors: false,
             retired_artboard_id: Default::default(),
             type_measured: Default::default(),
+            unresolved_fonts: Default::default(),
             plugins_evaluated: Default::default(),
             opened_artboard: None,
             units_from_file: false,
             index: Default::default(),
             checked_templates: Default::default(),
             guide_cache: Default::default(),
+            open_fill_cache: Default::default(),
+            open_fills_hidden: false,
             inline_cycles: Default::default(),
             mounted_art: vec![],
+            link_given: Default::default(),
             prepared_placed: Default::default(),
+            editable_read: None,
             placed_preview_keys: Default::default(),
             placed_preview_read_limit: Default::default(),
             image_preview_read_limit: Default::default(),
@@ -394,6 +406,20 @@ impl Document {
         id
     }
 
+    /// Gives `n`, a copy of an object, a fresh id, not those inside it. A copy that links to a file has
+    /// a new link ([`Self::link_given`]).
+    pub fn set_fresh_id(&mut self, n: &mut Node) {
+        n.id = self.alloc_id();
+        let linked = match &n.kind {
+            NodeKind::Image(im) => im.link.is_some(),
+            NodeKind::PlacedDocument(_) => true,
+            _ => false,
+        };
+        if linked {
+            self.link_given.set(n.id, crate::links::LinkGiven::new());
+        }
+    }
+
     pub fn peek_next_id(&self) -> u64 {
         self.next_id
     }
@@ -406,6 +432,12 @@ impl Document {
     /// Sets the counter, for co-editing: each person numbers new objects from a range of their own.
     pub fn set_next_id(&mut self, id: u64) {
         self.next_id = id;
+    }
+
+    /// Makes the next id at most `id`, what [`Self::peek_next_id`] gave before art was made that is
+    /// now dropped, so the ids of that art are given out again. Art that is kept must not have them.
+    pub fn take_back_ids(&mut self, id: u64) {
+        self.next_id = self.next_id.min(id);
     }
 
     /// Ensure `next_id` is above every id in the tree (after deserializing foreign data), then give
@@ -738,27 +770,32 @@ impl Document {
     /// below the layer's ruler guides and a ruler guide among them ([`Node::insert_index`]). A
     /// node that is or holds a dimension (a pasted one) sets [`Document::dimensions`].
     pub fn insert(&mut self, parent: Option<NodeId>, index: usize, node: Node) -> Result<NodeId, DocError> {
+        let id = node.id;
+        self.check_ruler_guide_place(&node, parent)?;
+        let index = if parent.and_then(|p| self.node(p)).is_some_and(|n| matches!(&n.kind, NodeKind::Repeat(r) if r.boundary().is_some())) {
+            index.min(self.children(parent).map_or(0, |c| c.len().saturating_sub(1)))
+        } else {
+            index
+        };
+        let node = Arc::new(node);
+        let ch = self.children_mut(parent)?;
+        let i = Node::insert_index(ch, index, &node);
+        ch.insert(i, node.clone());
+        self.note_links(&node);
+        Ok(id)
+    }
+
+    /// Sets [`Document::dimensions`] and [`Document::connectors`] when `node`, which goes into the
+    /// document, is or holds one, so edits keep it up to date.
+    pub fn note_links(&mut self, node: &Node) {
         fn holds_dimension(n: &Node) -> bool {
             n.extras().dimension.is_some() || n.children().into_iter().flatten().any(|c| holds_dimension(c))
         }
         fn holds_connector(n: &Node) -> bool {
             n.extras().connector.is_some() || n.children().into_iter().flatten().any(|c| holds_connector(c))
         }
-        let id = node.id;
-        self.check_ruler_guide_place(&node, parent)?;
-        let dimension = !self.dimensions && holds_dimension(&node);
-        let connector = !self.connectors && holds_connector(&node);
-        let index = if parent.and_then(|p| self.node(p)).is_some_and(|n| matches!(&n.kind, NodeKind::Repeat(r) if r.boundary().is_some())) {
-            index.min(self.children(parent).map_or(0, |c| c.len().saturating_sub(1)))
-        } else {
-            index
-        };
-        let ch = self.children_mut(parent)?;
-        let i = Node::insert_index(ch, index, &node);
-        ch.insert(i, Arc::new(node));
-        self.dimensions |= dimension;
-        self.connectors |= connector;
-        Ok(id)
+        self.dimensions = self.dimensions || holds_dimension(node);
+        self.connectors = self.connectors || holds_connector(node);
     }
 
     /// Remove a node and return it.
