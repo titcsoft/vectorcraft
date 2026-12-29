@@ -2181,8 +2181,9 @@ fn convert_to_artboards(s: &mut Session, p: &Value) -> Result<Value> {
         // The highest artboard id the document has, kept up to date as artboards are added.
         let mut top = d.artboards.iter().map(|a| a.id).max();
         for (id, b) in boxes {
-            // Named one past the highest artboard id the document has, whatever id it is given.
-            let number = top.map_or(1, |m| m.saturating_add(1));
+            // Named one past the highest artboard id the document has, whatever id it is given. The ids
+            // of a document that several people edit are too high for a name.
+            let number = if d.numbers_in_a_range() { d.artboards.len() as u32 + 1 } else { top.map_or(1, |m| m.saturating_add(1)) };
             let aid = d.next_artboard_id_above(top);
             top = top.max(Some(aid));
             d.artboards.push(vectorcraft_doc::Artboard {

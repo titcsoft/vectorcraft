@@ -1,6 +1,8 @@
 //! Two and more people in one room: sessions that exchange only the bytes a server relays.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::collections::BTreeSet;
+
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, NodeId};
 use vectorcraft_engine::Session;
@@ -60,7 +62,7 @@ fn room(n: usize, start: impl FnOnce(&mut Session)) -> Vec<Person> {
 }
 
 /// Everyone sends what they changed, then takes in the others'.
-fn sync(people: &mut [Person]) {
+fn exchange(people: &mut [Person]) {
     let mut sent = Vec::new();
     for (i, p) in people.iter_mut().enumerate() {
         p.s.collab_sync();
@@ -71,6 +73,13 @@ fn sync(people: &mut [Person]) {
             p.link.import(b).expect("import");
         }
         p.s.collab_sync();
+    }
+}
+
+/// As [`exchange`], after which nobody is in the middle of something: all are in step with the room.
+fn sync(people: &mut [Person]) {
+    exchange(people);
+    for (i, p) in people.iter().enumerate() {
         assert_eq!(p.s.collab_stopped(p.doc), None);
         assert_eq!(p.s.collab_check(p.doc), None, "person {i} is in step with the room");
     }
@@ -167,6 +176,305 @@ fn a_reader_cannot_edit_and_still_follows() {
     assert!(p[1].has(a));
     p[1].select(&[a]);
     assert!(p[1].s.collab_presence(doc, None).is_some_and(|here| here.selected == [NodeId(a)]));
+}
+
+/// While the second person waits for something, the first draws one object and deletes `old`.
+fn meanwhile(p: &mut [Person], old: u64) -> u64 {
+    let new = p[0].rect(100.0);
+    p[0].select(&[old]);
+    p[0].run("edit.clear", json!({}));
+    exchange(p);
+    assert!(p[1].has(new) && !p[1].has(old), "it shows at once");
+    new
+}
+
+#[test]
+fn a_script_that_waits_keeps_what_another_person_does_meanwhile() {
+    for stops in [false, true] {
+        let mut p = room(2, |_| {});
+        let old = p[0].rect(300.0);
+        sync(&mut p);
+        p[1].s.script_frames = true;
+        let source = "vc.run('shape.rectangle', {x: 1, y: 1, width: 5, height: 5}); $.sleep(200); vc.run('shape.rectangle', {x: 9, y: 9, width: 5, height: 5});";
+        p[1].run("script.run", json!({"source": source, "name": "t.js"}));
+        assert!(p[1].s.script_pump().is_none(), "it waits");
+        let before = p[0].d().node_count();
+        let new = meanwhile(&mut p, old);
+        assert_eq!(p[0].d().node_count(), before);
+        if stops {
+            p[1].s.script_interrupt().set();
+        }
+        let ended = (0..500).find_map(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            p[1].s.script_pump()
+        });
+        assert_eq!(ended.expect("ends").is_err(), stops);
+        sync(&mut p);
+        let drew = if stops { 0 } else { 2 };
+        for p in &p {
+            assert!(p.has(new) && !p.has(old), "stopped {stops}");
+            assert_eq!(p.d().node_count(), before + drew, "stopped {stops}: what the script drew");
+        }
+        if !stops {
+            p[1].run("edit.undo", json!({}));
+            sync(&mut p);
+            for p in &p {
+                assert!(p.has(new) && !p.has(old), "after the undo of the script");
+                assert_eq!(p.d().node_count(), before);
+            }
+        }
+    }
+}
+
+/// A plug-in runs on the selection of `s` and waits for the answer to a command call.
+fn begin_plug_in(s: &mut Session) {
+    let (id, grant) = ("test.engine.waits", json!(["doc.read", "doc.write", "commands"]));
+    let manifest = format!(r#"{{"id":"{id}","name":"Test","kind":"filter","api":2,"permissions":{grant},"commandAllowlist":["select.all"]}}"#);
+    let wasm = wat::parse_str(vectorcraft_plugins::wat::with_imports(&manifest, "", "", r#"{"objects":[]}"#)).expect("wat");
+    s.allow_plugin_grants_from_requests();
+    let install = json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant, "replace": true});
+    s.execute("plugin.install", &install).expect("installs");
+    vectorcraft_engine::cmd::plugin::FilterRun::begin_calls(s, "plugin.run", &json!({"id": id})).expect("begins");
+}
+
+#[test]
+fn a_canceled_plug_in_run_keeps_what_another_person_did_meanwhile() {
+    let mut p = room(2, |_| {});
+    let [own, old] = [p[1].rect(10.0), p[0].rect(300.0)];
+    sync(&mut p);
+    p[1].select(&[own]);
+    begin_plug_in(&mut p[1].s);
+    let new = meanwhile(&mut p, old);
+    p[1].s.end_plugin_calls();
+    sync(&mut p);
+    assert!(p.iter().all(|p| p.has(own) && p.has(new) && !p.has(old)));
+}
+
+#[test]
+fn redo_after_a_canceled_undo_group_keeps_what_another_person_did() {
+    let mut p = room(2, |_| {});
+    let a = p[0].rect(10.0);
+    sync(&mut p);
+    p[0].run("edit.undo", json!({}));
+    sync(&mut p);
+    p[0].run("edit.undoGroup.begin", json!({}));
+    p[0].rect(60.0);
+    let c = p[1].rect(200.0);
+    exchange(&mut p);
+    p[0].run("edit.undoGroup.end", json!({"cancel": true}));
+    p[0].run("edit.redo", json!({}));
+    sync(&mut p);
+    assert!(p.iter().all(|p| p.has(a) && p.has(c)));
+}
+
+fn symbols(p: &Person) -> Vec<&str> {
+    p.d().symbols.iter().map(|s| s.name.as_str()).filter(|n| n.len() == 1).collect()
+}
+
+fn art(p: &Person, name: &str) -> Value {
+    serde_json::to_value(&p.d().symbols.iter().find(|s| s.name == name).expect("the symbol").art).expect("json")
+}
+
+fn symbol(p: &mut [Person], name: &str) {
+    let id = p[0].rect(20.0);
+    p[0].run("symbol.new", json!({"name": name, "ids": [id]}));
+}
+
+#[test]
+fn a_symbol_made_while_another_person_edits_one_stays() {
+    let mut p = room(2, |_| {});
+    symbol(&mut p, "A");
+    sync(&mut p);
+    let before = art(&p[1], "A");
+    p[1].run("symbol.edit", json!({"name": "A"}));
+    p[1].rect(40.0);
+    symbol(&mut p, "B");
+    exchange(&mut p);
+    p[1].run("symbol.exitEditing", json!({}));
+    sync(&mut p);
+    let edited = art(&p[1], "A");
+    for p in &p {
+        assert_eq!(symbols(p), ["A", "B"]);
+        assert_eq!(art(p, "A"), edited);
+    }
+    // The exit, the object and the entry.
+    for _ in 0..3 {
+        p[1].run("edit.undo", json!({}));
+    }
+    sync(&mut p);
+    for p in &p {
+        assert_eq!(symbols(p), ["A", "B"], "after the undo");
+        assert_eq!(art(p, "A"), before);
+    }
+}
+
+#[test]
+fn what_two_people_add_to_the_lists_at_once_stays() {
+    let mut p = room(2, |_| {});
+    p[0].run("swatch.newGroup", json!({"name": "G", "colors": ["#010203"]}));
+    let drawn = [p[0].rect(10.0), p[1].rect(100.0)];
+    sync(&mut p);
+    let named = ["Mine", "Theirs"];
+    for ((p, name), id) in p.iter_mut().zip(named).zip(drawn) {
+        p.run("swatch.new", json!({"name": name, "color": "#112233"}));
+        p.run("swatch.new", json!({"name": format!("{name} in G"), "color": "#112233", "group": "G"}));
+        p.run("artboard.new", json!({"name": name}));
+        p.run("graphicStyle.new", json!({"name": name, "id": id}));
+        p.run("symbol.new", json!({"name": name, "ids": [id]}));
+        p.run("brush.new", json!({"name": name, "type": "calligraphic"}));
+        // Each goes on alone, as while the connection is away.
+        p.s.collab_sync();
+    }
+    sync(&mut p);
+    for p in &p {
+        let d = p.d();
+        let group = d.swatch_groups.iter().find(|g| g.name == "G").expect("the group");
+        for name in named {
+            assert!(d.swatches.iter().any(|s| s.name == name), "the swatch {name}");
+            assert!(group.swatches.iter().any(|s| s.name == format!("{name} in G")), "the swatch {name} of the group");
+            assert!(d.artboards.iter().any(|a| a.name == name), "the artboard {name}");
+            assert!(d.graphic_styles.iter().any(|g| g.name == name), "the graphic style {name}");
+            assert!(d.symbols.iter().any(|s| s.name == name), "the symbol {name}");
+            assert!(d.unknown["brushes"].as_array().is_some_and(|all| all.iter().any(|b| b["name"] == name)), "the brush {name}");
+        }
+    }
+    for _ in 0..2 {
+        p[0].run("edit.undo", json!({}));
+    }
+    sync(&mut p);
+    assert!(p.iter().all(|p| p.d().symbols.iter().any(|s| s.name == "Theirs") && !p.d().symbols.iter().any(|s| s.name == "Mine")));
+}
+
+#[test]
+fn undoing_the_first_brush_keeps_the_default_ones() {
+    let brushes = |p: &Person| vectorcraft_brush::library(p.d()).into_iter().map(|b| b.name).collect::<BTreeSet<_>>();
+    for (shared_first, at_once) in [(true, false), (true, true), (false, false)] {
+        let mine = json!({"name": "Mine", "type": "calligraphic"});
+        let mut p = room(2, |s| {
+            if !shared_first {
+                s.execute("brush.new", &mine).expect("a brush");
+            }
+        });
+        let mut want = brushes(&p[0]);
+        if shared_first {
+            p[0].run("brush.new", mine.clone());
+            sync(&mut p);
+        } else {
+            want.remove("Mine");
+        }
+        if at_once {
+            p[0].run("edit.undo", json!({}));
+        }
+        p[1].run("brush.new", json!({"name": "Theirs", "type": "calligraphic"}));
+        if !at_once {
+            sync(&mut p);
+            p[0].run("edit.undo", json!({}));
+        }
+        sync(&mut p);
+        want.insert("Theirs".into());
+        assert!(want.len() > 2, "there are default brushes");
+        for p in &p {
+            assert_eq!(brushes(p), want, "shared first: {shared_first}, at once: {at_once}");
+        }
+    }
+}
+
+#[test]
+fn two_people_who_delete_each_others_artboard_keep_a_document_with_one() {
+    let mut p = room(2, |_| {});
+    p[0].run("artboard.new", json!({"name": "Second"}));
+    sync(&mut p);
+    for (i, p) in p.iter_mut().enumerate() {
+        p.run("artboard.delete", json!({"index": i}));
+    }
+    sync(&mut p);
+    assert_eq!(p[0].d().artboards.len(), 1);
+    p[1].run("artboard.new", json!({"name": "Third"}));
+    sync(&mut p);
+    assert!(p.iter().all(|p| p.d().artboards.len() == 2 && p.d().artboards.iter().any(|a| a.name == "Third")));
+}
+
+#[test]
+fn redo_steps_from_before_symbol_editing_take_nothing_of_others_along() {
+    let mut p = room(2, |_| {});
+    symbol(&mut p, "A");
+    sync(&mut p);
+    p[0].rect(80.0);
+    p[0].run("edit.undo", json!({}));
+    p[0].run("symbol.edit", json!({"name": "A"}));
+    p[0].run("edit.undo", json!({}));
+    sync(&mut p);
+    let theirs = p[1].rect(200.0);
+    sync(&mut p);
+    p[0].run("edit.redo", json!({}));
+    p[0].run("symbol.exitEditing", json!({}));
+    let _ = p[0].s.execute("edit.redo", &json!({}));
+    sync(&mut p);
+    assert!(p.iter().all(|p| p.has(theirs)));
+}
+
+#[test]
+fn canceling_a_part_of_an_undo_group_keeps_what_another_person_did() {
+    for drew_before in [false, true] {
+        let mut p = room(2, |_| {});
+        p[0].run("edit.undoGroup.begin", json!({}));
+        let before = drew_before.then(|| p[0].rect(40.0));
+        let scope = p[0].s.begin_undo_scope().expect("a document");
+        let mine = p[0].rect(20.0);
+        let theirs = p[1].rect(200.0);
+        exchange(&mut p);
+        p[0].s.end_undo_scope(scope, true);
+        p[0].run("edit.undoGroup.end", json!({}));
+        sync(&mut p);
+        for p in &p {
+            assert!(p.has(theirs) && !p.has(mine) && before.is_none_or(|b| p.has(b)), "drew before: {drew_before}");
+        }
+    }
+}
+
+#[test]
+fn a_script_that_waits_in_symbol_editing_still_edits_the_symbol() {
+    let mut p = room(2, |_| {});
+    symbol(&mut p, "A");
+    sync(&mut p);
+    let (layers, before) = (p[0].d().layers.len(), art(&p[0], "A"));
+    p[1].s.script_frames = true;
+    let source = "vc.run('symbol.edit', {name: 'A'}); $.sleep(200); vc.run('shape.rectangle', {x: 9, y: 9, width: 5, height: 5}); vc.run('symbol.exitEditing', {});";
+    p[1].run("script.run", json!({"source": source, "name": "t.js"}));
+    assert!(p[1].s.script_pump().is_none(), "it waits");
+    symbol(&mut p, "B");
+    exchange(&mut p);
+    let ended = (0..500).find_map(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        p[1].s.script_pump()
+    });
+    ended.expect("ends").expect("runs");
+    sync(&mut p);
+    for p in &p {
+        assert_eq!(symbols(p), ["A", "B"]);
+        assert_eq!(p.d().layers.len(), layers, "the layer of the editing mode is gone");
+        assert_ne!(art(p, "A"), before, "the script drew in the symbol");
+    }
+}
+
+#[test]
+fn a_room_opened_while_a_plug_in_runs_stays_open() {
+    let mut p = room(1, |_| {});
+    let own = p[0].rect(10.0);
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).expect("a document");
+    s.execute("shape.rectangle", &json!({"x": 1, "y": 1, "width": 5, "height": 5})).expect("draws");
+    begin_plug_in(&mut s);
+    sync(&mut p);
+    let link = Link::new();
+    link.import(&p[0].link.snapshot().expect("snapshot")).expect("import");
+    let i = s.collab_join(link.clone(), "Room").expect("join");
+    let doc = s.documents()[i].uid;
+    s.end_plugin_calls();
+    p.push(Person { s, link, doc });
+    let theirs = p[0].rect(60.0);
+    sync(&mut p);
+    assert!(p[1].has(own) && p[1].has(theirs));
 }
 
 /// A small PNG.
@@ -576,6 +884,11 @@ fn an_entry_that_does_not_read_never_stops_the_room() {
     let (on_layer, looped) = (format!("{layer} 9"), "901 9");
     let entries = [
         ("field", "artboards", "{\"not\":1}"),
+        ("field", "artboards/9", "1"),
+        ("field", "swatches/x", "{\"name\":1}"),
+        ("field", "swatch_groups/x/swatches/y", "{}"),
+        ("field", "swatch_groups/x", "{\"name\":\"x\"}"),
+        ("field", "unknown", "7"),
         ("field", "version", "[]"),
         ("field", "no such field", "{"),
         // An object that says it is another, and ids no object may have.

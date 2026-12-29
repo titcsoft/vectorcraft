@@ -737,15 +737,20 @@ impl Document {
     /// as given out, so an artboard made after an undo does not take the id of one the undo took
     /// away.
     pub fn next_artboard_id(&self) -> u32 {
-        let id = free_id(self.artboards.iter().map(|a| a.id).chain([self.retired_artboard_id.get()]));
+        let used = || self.artboards.iter().map(|a| a.id).chain([self.retired_artboard_id.get()]);
+        let id = self.free_id_of_own_range(used()).unwrap_or_else(|| free_id(used()));
         self.retired_artboard_id.raise(id);
         id
     }
 
     /// [`Document::next_artboard_id`] when `top` is the highest id the artboards have (`None`: there
     /// are none). It reads no artboard unless that id is `u32::MAX`, so a caller that adds many
-    /// artboards and keeps `top` up to date gets each id in constant time.
+    /// artboards and keeps `top` up to date gets each id in constant time. While several people edit
+    /// the document it reads them all, so add each artboard before the next call.
     pub fn next_artboard_id_above(&self, top: Option<u32>) -> u32 {
+        if self.numbers_in_a_range() {
+            return self.next_artboard_id();
+        }
         match top.unwrap_or(0).max(self.retired_artboard_id.get()).checked_add(1) {
             Some(id) => {
                 self.retired_artboard_id.raise(id);
@@ -757,7 +762,10 @@ impl Document {
 
     /// Record that the artboard with `id` was deleted: no later artboard takes its id.
     pub fn retire_artboard_id(&self, id: u32) {
-        self.retired_artboard_id.raise(id);
+        // The id of another person's range would hide which ones of the own range are given out.
+        if self.own_id_range().is_none_or(|own| own.contains(&id)) {
+            self.retired_artboard_id.raise(id);
+        }
     }
 
     pub fn pattern(&self, name: &str) -> Option<&PatternDef> {

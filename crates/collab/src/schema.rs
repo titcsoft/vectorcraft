@@ -10,7 +10,7 @@
 //! | `meta` | `schema` (this number), and `format`, the format of the file the room was seeded from |
 //! | `node` | object id → the object as JSON, without its children |
 //! | `place` | object id → `<parent id> <place>` ([`crate::order`]); the parent of a top-level layer is `0` |
-//! | `field` | every other part of the document by its name in the saved file, as JSON; an entry of `images` and `unknown` has one of its own (`images/<key>`) |
+//! | `field` | every other part of the document by its name in the saved file, as JSON; what a list or map holds has entries of its own ([`crate::parts`]), so has an entry of `images` (`images/<key>`) |
 //!
 //! The bytes of a picture are not in the document but in the room's media store. Its entry names
 //! them: `sha256` is their hash in hex, and `proxy` that of the preview a linked picture has. Entries
@@ -28,8 +28,9 @@
 ///
 /// It also rises when `vectorcraft_doc::FORMAT_VERSION` gives a stored value another meaning,
 /// because only the opening of a file migrates one. Schema 3 is format 4, in which a Pucker &
-/// Bloat amount bends a path twice as far as before.
-pub const SCHEMA: u32 = 3;
+/// Bloat amount bends a path twice as far as before. Schema 4 gives each item of a list, such as a
+/// swatch or an artboard, an entry of its own.
+pub const SCHEMA: u32 = 4;
 
 const _: () = assert!(vectorcraft_doc::FORMAT_VERSION == 4, "does a value in a room mean something else now? Then SCHEMA rises too");
 
@@ -47,12 +48,13 @@ pub(crate) const NOT_FIELDS: [&str; 2] = ["layers", "next_id"];
 pub(crate) const OWN_FIELDS: [&str; 5] = ["last_view", "layers_open", "transparency_grid", "export_settings", "pattern_edit"];
 /// Entries of `unknown` each person keeps: the current brush and symbol.
 pub(crate) const OWN_UNKNOWN: [&str; 2] = ["currentBrush", "currentSymbol"];
-/// Fields that are maps, written an entry at a time.
-pub(crate) const MAPS: [&str; 2] = [IMAGES, "unknown"];
+/// What a file holds that VectorCraft keeps by a name of its own, or does not know.
+pub(crate) const UNKNOWN: &str = "unknown";
 pub(crate) const IMAGES: &str = "images";
 
+pub(crate) const ARTBOARDS: &str = "artboards";
 /// Fields a document does not read without.
-pub(crate) const REQUIRED: [&str; 2] = ["version", "artboards"];
+pub(crate) const REQUIRED: [&str; 2] = ["version", ARTBOARDS];
 
 const LANE: u64 = 1 << 32;
 

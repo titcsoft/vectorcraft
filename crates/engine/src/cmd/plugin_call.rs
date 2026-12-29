@@ -657,7 +657,7 @@ pub(crate) fn transaction(s: &mut Session, label: &str, f: impl FnOnce(&mut Sess
 pub(crate) struct Transaction {
     own: bool,
     saved: Saved,
-    start: Vec<crate::DocState>,
+    pub(super) start: Vec<crate::DocState>,
     active: Option<usize>,
     trace: Option<super::Traced>,
 }
@@ -681,7 +681,8 @@ impl Transaction {
     }
 
     /// Ends it with `r`, what was done in it: kept as one undo step when it succeeded, else every
-    /// document and the session state go back to how they were when it began → `r`.
+    /// document and the session state go back to how they were when it began, but for what others
+    /// changed in a room and a room opened since → `r`.
     pub(crate) fn end(self, s: &mut Session, r: Result<Value>) -> Result<Value> {
         let Transaction { own, saved, start, active, trace } = self;
         s.trace_hand_off = trace;
@@ -702,6 +703,7 @@ impl Transaction {
             }
             Err(e) => {
                 let open = std::mem::replace(&mut s.docs, start);
+                let started: Vec<u64> = s.docs.iter().map(|d| d.uid).collect();
                 for st in &mut s.docs {
                     // Past the newest revision the document reached, so the restored one redraws. A
                     // document the transaction left as it was keeps its revision, so a run made
@@ -722,6 +724,9 @@ impl Transaction {
                     }
                     crate::deselect_hidden(&s.menu, &st.doc, &mut st.selection);
                 }
+                // The page can open a room while the run waits: the run did not make that document.
+                let joined: Vec<_> = open.into_iter().filter(|d| !started.contains(&d.uid) && s.in_a_room(d.uid)).collect();
+                s.docs.extend(joined);
                 s.active = active;
                 if own && let Some(st) = s.active_mut() {
                     st.interaction = None;

@@ -9,7 +9,8 @@
 //!
 //! Undo stays the document's own stack of earlier documents. What others write goes into every
 //! one of them too, so a step back takes back only what this person did, and leaves an object
-//! alone once someone else has changed it since.
+//! alone once someone else has changed it since. The same holds for the documents a running script or
+//! plug-in keeps aside while it waits.
 
 use std::sync::Arc;
 
@@ -17,7 +18,7 @@ use vectorcraft_collab::Replica;
 pub use vectorcraft_collab::{Error, Link, Presence, SCHEMA};
 use vectorcraft_doc::Document;
 
-use crate::{EngineError, Result, Session};
+use crate::{DocState, EngineError, History, Interaction, Result, Session, UndoGroup};
 
 /// Undo steps a document in a room keeps: others' changes go into each.
 const ROOM_UNDO: usize = 100;
@@ -39,8 +40,64 @@ fn in_editing_mode(d: &Document) -> bool {
     d.symbol_edit.is_some() || d.mask_edit.is_some() || d.pattern_edit.is_some()
 }
 
+/// The documents that Undo, Redo or a cancel can put back, except the redo steps parked in
+/// [`History::symbol_edit_return`].
+fn earlier<'a>(
+    history: &'a mut History,
+    group: &'a mut Option<UndoGroup>,
+    interaction: &'a mut Option<Interaction>,
+) -> impl Iterator<Item = &'a mut Arc<Document>> {
+    let steps = history.undo.iter_mut().chain(&mut history.redo);
+    let of_group = group.iter_mut().flat_map(|g| {
+        let scopes = g.joined_scopes.iter_mut().flat_map(|s| std::iter::once(&mut s.doc).chain(&mut s.first));
+        g.redo.iter_mut().chain(&mut g.earlier_redo).map(|s| &mut s.doc).chain(&mut g.first).chain(scopes)
+    });
+    steps.map(|s| &mut s.doc).chain(of_group).chain(interaction.iter_mut().map(|i| &mut i.doc))
+}
+
+/// Gives `st`'s documents the default brushes as brushes of their own. A document without a library
+/// has the defaults, but in a room, which holds each brush apart, it would take the first brush that
+/// someone else adds for all of them.
+fn store_brushes(st: &mut DocState) {
+    let mut given = Vec::new();
+    for d in std::iter::once(&mut st.doc).chain(earlier(&mut st.history, &mut st.undo_group, &mut st.interaction)) {
+        if !d.unknown.contains_key(vectorcraft_brush::DOC_KEY) {
+            let was = Arc::as_ptr(d);
+            let library = vectorcraft_brush::library(d);
+            vectorcraft_brush::store(Arc::make_mut(d), &library);
+            given.push((was, d.clone()));
+        }
+    }
+    for (was, now) in &given {
+        st.history.rebind_bookmarks(*was, now);
+    }
+}
+
+/// Fits the rest of `st` to its document, which others' changes came into; `was` is where that
+/// document was before.
+fn took_in(st: &mut DocState, replica: &Replica, was: *const Document) {
+    if st.doc.images.values().any(|b| b.mime == vectorcraft_doc::FILE_FONT_MIME) {
+        // Type someone changed, and any whose font arrived now, is not bound to it yet.
+        let _ = vectorcraft_text::FontDb::global().bind_document_file_fonts(Arc::make_mut(&mut st.doc));
+    }
+    replica.own_ids(&mut st.doc);
+    st.history.rebind_bookmarks(was, &st.doc);
+    // The redo steps parked here lack the change ([`earlier`]): they go, and leaving symbol editing is
+    // a step of its own.
+    st.history.symbol_edit_return = Default::default();
+    if let Some(g) = &mut st.undo_group {
+        g.symbol_edit_return = Default::default();
+        for scope in &mut g.joined_scopes {
+            scope.symbol_edit_return = Default::default();
+        }
+    }
+    st.selection.prune(&st.doc);
+    st.leave_isolation_if_gone();
+    st.revision += 1;
+}
+
 /// Lets `st` give out only ids that no object of its room has had ([`Replica::own_ids`]).
-fn own_ids(st: &mut crate::DocState, replica: &Replica) {
+fn own_ids(st: &mut DocState, replica: &Replica) {
     let was = Arc::as_ptr(&st.doc);
     replica.own_ids(&mut st.doc);
     st.history.rebind_bookmarks(was, &st.doc);
@@ -61,6 +118,7 @@ impl Session {
         if in_editing_mode(&st.doc) || st.interaction.is_some() {
             return Err(EngineError::Other("finish the current edit before sharing the document".into()));
         }
+        store_brushes(st);
         let replica = Replica::seed(link, &st.doc).map_err(|e| refused(&e))?;
         replica.own_ids(&mut st.doc);
         let doc = st.uid;
@@ -90,6 +148,10 @@ impl Session {
             self.rooms.push(Room { doc: st.uid, replica, read_only: false, stopped: None });
         }
         Ok(i)
+    }
+
+    pub(crate) fn in_a_room(&self, doc: u64) -> bool {
+        self.room(doc).is_some()
     }
 
     /// Why co-editing `doc` stopped; it is then read-only.
@@ -136,19 +198,21 @@ impl Session {
     pub fn collab_sync(&mut self) {
         let mut rooms = std::mem::take(&mut self.rooms);
         rooms.retain(|r| self.docs.iter().any(|d| d.uid == r.doc));
-        for room in &mut rooms {
-            if room.stopped.is_none()
-                && let Err(e) = self.sync_room(room)
-            {
-                room.stopped = Some(e.to_string());
+        self.with_script_documents(|s, script_docs| {
+            for room in &mut rooms {
+                if room.stopped.is_none()
+                    && let Err(e) = s.sync_room(room, script_docs)
+                {
+                    room.stopped = Some(e.to_string());
+                }
             }
-        }
+        });
         self.rooms = rooms;
     }
 
-    fn sync_room(&mut self, room: &mut Room) -> std::result::Result<(), Error> {
+    fn sync_room(&mut self, room: &mut Room, script_docs: &mut [DocState]) -> std::result::Result<(), Error> {
         let script = self.script_running();
-        let Some(st) = self.document_mut(room.doc) else { return Ok(()) };
+        let Some(st) = self.docs.iter_mut().find(|d| d.uid == room.doc) else { return Ok(()) };
         if in_editing_mode(&st.doc) {
             return Ok(());
         }
@@ -168,20 +232,18 @@ impl Session {
         if let Some(extra) = st.history.undo.len().checked_sub(ROOM_UNDO) {
             st.history.undo.drain(..extra);
         }
-        let was = Arc::as_ptr(&st.doc);
-        let steps = st.history.undo.iter_mut().chain(&mut st.history.redo).map(|s| &mut s.doc);
-        let group = st.undo_group.iter_mut().filter_map(|g| g.first.as_mut());
-        let baseline = st.interaction.iter_mut().map(|i| &mut i.doc);
-        if room.replica.apply(&mut st.doc, steps.chain(group).chain(baseline))? {
-            if st.doc.images.values().any(|b| b.mime == vectorcraft_doc::FILE_FONT_MIME) {
-                // Type someone changed, and any whose font arrived now, is not bound to it yet.
-                let _ = vectorcraft_text::FontDb::global().bind_document_file_fonts(Arc::make_mut(&mut st.doc));
+        let calls = self.plugin_calling.iter_mut().flat_map(|c| c.documents_to_go_back_to());
+        let mut aside: Vec<&mut DocState> = calls.chain(script_docs).filter(|d| d.uid == room.doc).collect();
+        let was: Vec<_> = std::iter::once(&*st).chain(aside.iter().map(|d| &**d)).map(|d| Arc::as_ptr(&d.doc)).collect();
+        let kept = aside.iter_mut().flat_map(|d| {
+            let DocState { doc, history, undo_group, interaction, .. } = &mut **d;
+            std::iter::once(doc).chain(earlier(history, undo_group, interaction))
+        });
+        let steps = earlier(&mut st.history, &mut st.undo_group, &mut st.interaction);
+        if room.replica.apply(&mut st.doc, steps.chain(kept))? {
+            for (d, was) in std::iter::once(st).chain(aside).zip(was) {
+                took_in(d, &room.replica, was);
             }
-            room.replica.own_ids(&mut st.doc);
-            st.history.rebind_bookmarks(was, &st.doc);
-            st.selection.prune(&st.doc);
-            st.leave_isolation_if_gone();
-            st.revision += 1;
         }
         if !busy && let Some(st) = self.document_mut(room.doc) {
             // The room keeps the document: closing it loses nothing the page has not been told of.

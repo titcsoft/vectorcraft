@@ -2738,7 +2738,7 @@ impl StyleIndex {
 
     /// An id no style of `d`, the document of this index, has ([`Document::next_graphic_style_id`]).
     fn next_id(&self, d: &Document) -> u32 {
-        self.top_id.checked_add(1).unwrap_or_else(|| d.next_graphic_style_id())
+        self.top_id.checked_add(1).filter(|_| !d.numbers_in_a_range()).unwrap_or_else(|| d.next_graphic_style_id())
     }
 }
 

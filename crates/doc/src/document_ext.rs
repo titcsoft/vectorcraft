@@ -1436,7 +1436,30 @@ impl Document {
 
     /// An id no graphic style has.
     pub fn next_graphic_style_id(&self) -> u32 {
-        free_id(self.graphic_styles.iter().map(|g| g.id))
+        let used = || self.graphic_styles.iter().map(|g| g.id);
+        self.free_id_of_own_range(used()).unwrap_or_else(|| free_id(used()))
+    }
+
+    /// Whether several people edit the document at once and each numbers new objects from a range of
+    /// their own ([`Document::set_next_id`]), as they then do artboards and graphic styles.
+    pub fn numbers_in_a_range(&self) -> bool {
+        self.peek_next_id() >> 32 != 0
+    }
+
+    /// The ids for artboards and graphic styles that go with the range of object ids in use: nobody
+    /// else gives these out. `None` for a document that one person edits.
+    pub(crate) fn own_id_range(&self) -> Option<std::ops::RangeInclusive<u32>> {
+        let range = u32::try_from(self.peek_next_id() >> 32).ok().filter(|r| (1..1 << 20).contains(r))?;
+        Some((range << 11)..=(range << 11 | 0x7ff))
+    }
+
+    /// An id of [`Document::own_id_range`] that none of `used` has: one past the last, or once that
+    /// is given out the lowest free one. `None` when none is left or there is no such range.
+    pub(crate) fn free_id_of_own_range(&self, used: impl Iterator<Item = u32>) -> Option<u32> {
+        let mut ids = self.own_id_range()?;
+        let used: std::collections::HashSet<u32> = used.filter(|id| ids.contains(id)).collect();
+        let Some(last) = used.iter().max() else { return ids.next() };
+        Some(last + 1).filter(|id| ids.contains(id)).or_else(|| ids.find(|id| !used.contains(id)))
     }
 
     /// The id of graphic style `index`, assigning one if it has none yet.

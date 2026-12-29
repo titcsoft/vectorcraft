@@ -10,6 +10,7 @@
 mod link;
 mod media;
 mod order;
+mod parts;
 mod presence;
 mod replica;
 pub mod schema;

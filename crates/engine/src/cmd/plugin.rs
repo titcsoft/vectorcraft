@@ -292,6 +292,12 @@ pub(crate) struct Calling {
     tx: super::plugin_call::Transaction,
 }
 
+impl Calling {
+    pub(crate) fn documents_to_go_back_to(&mut self) -> &mut [crate::DocState] {
+        &mut self.tx.start
+    }
+}
+
 /// A module that a load in another place checked ([`Session::hand_in_checked_plugin`]): its
 /// SHA-256 and the manifest JSON that load read.
 pub(crate) struct Checked {

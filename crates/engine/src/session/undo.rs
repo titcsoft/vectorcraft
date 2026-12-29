@@ -586,10 +586,9 @@ impl Session {
             .and_then(|g| g.first.as_ref())
             .and_then(|first| st.history.undo.last().filter(|e| Arc::ptr_eq(&e.doc, first)))
             .and_then(|e| e.subject.clone());
-        let joined = st.undo_group.as_ref().map(|g| (st.doc.clone(), st.selection.clone(), g.first.clone()));
+        let joined = st.undo_group.as_ref().map(|_| st.selection.clone());
         let isolation = st.isolation;
         let isolation_changes = st.isolation_changes;
-        let symbol_edit_return = st.history.symbol_edit_return.clone();
         let transform_again = RepeatBaseline::capture(st);
         let group_transform_again = st.undo_group.as_ref().map(|g| g.transform_again.clone());
         let step_selections = match &st.undo_group {
@@ -599,7 +598,14 @@ impl Session {
         let mut id = Arc::new(());
         let (outer_scopes, moved_states) = st.undo_group.as_mut().map_or((vec![], 0), |g| {
             let outer = g.joined_scopes.clone();
-            g.joined_scopes.push(JoinedScope { id: id.clone(), journal, kept: cmd::Unrecorded::of(&st.doc) });
+            g.joined_scopes.push(JoinedScope {
+                id: id.clone(),
+                journal,
+                kept: cmd::Unrecorded::of(&st.doc),
+                doc: st.doc.clone(),
+                first: g.first.clone(),
+                symbol_edit_return: st.history.symbol_edit_return.clone(),
+            });
             (outer, g.moved_states.len())
         });
         if joined.is_none() {
@@ -626,7 +632,6 @@ impl Session {
             row_remaps,
             journal,
             joined,
-            symbol_edit_return,
             isolation,
             isolation_changes,
             paint,
@@ -815,19 +820,19 @@ impl Session {
     pub fn end_undo_scope(&mut self, mut scope: UndoScope, cancel: bool) {
         let (uid, id) = (scope.uid, scope.id.clone());
         let Some(group) = self.document_mut(uid).and_then(|st| st.undo_group.as_ref()) else { return };
-        let Some(joined) = scope.joined.take() else {
+        let Some(selection) = scope.joined.take() else {
             if Arc::ptr_eq(&group.id, &id) {
                 self.close_undo_groups(cancel, Some(uid), Some(scope.appearance_item));
             }
             return;
         };
         let Some(own) = group.joined_scopes.iter().find(|j| Arc::ptr_eq(&j.id, &id)) else { return };
-        let kept = own.kept.clone();
+        let own = own.clone();
         scope.journal = own.journal;
         if cancel {
             self.restore_new_type_attrs(uid, scope.journal, &scope.new_type);
         }
-        self.end_joined_scope(scope, joined, kept, cancel);
+        self.end_joined_scope(scope, selection, own, cancel);
         if let Some(g) = self.document_mut(uid).and_then(|st| st.undo_group.as_mut()) {
             g.joined_scopes.retain(|j| !Arc::ptr_eq(&j.id, &id));
             if g.joined_scopes.is_empty() {
@@ -878,13 +883,13 @@ impl Session {
         self.remove_undo_group_journal(entries, &steps, None);
     }
 
-    /// [`Session::end_undo_scope`] for a scope that joined the open undo group: `joined` is its
-    /// [`UndoScope::joined`] and `kept` its [`JoinedScope::kept`]. The group still lists the scope.
+    /// [`Session::end_undo_scope`] for a scope that joined the open undo group: `selection` is its
+    /// [`UndoScope::joined`]. The group still lists the scope.
     fn end_joined_scope(
         &mut self,
         mut scope: UndoScope,
-        (mut doc, mut selection, first): (Arc<Document>, Selection, Option<Arc<Document>>),
-        kept: cmd::Unrecorded,
+        mut selection: Selection,
+        JoinedScope { kept, mut doc, first, symbol_edit_return, .. }: JoinedScope,
         cancel: bool,
     ) {
         if !cancel {
@@ -993,13 +998,14 @@ impl Session {
         let preview_item = interaction.as_ref().and_then(|it| it.active_appearance_item.clone());
         let canceled_paint = interaction.and_then(|it| it.canceled_paint(tool_paints, new_art_basic));
         st.selection = selection;
+        st.selection.prune(&st.doc);
         st.selections = st.selections.wrapping_add(1);
         st.restore_isolation(scope.isolation, &undone, scope.isolation_changes);
         cmd::globaledit::follow_history(st);
         st.drop_stale_variables_highlight();
         deselect_hidden(&menu, &st.doc, &mut st.selection);
         st.history.recost_last(&st.doc);
-        st.history.restore_symbol_edit_return(scope.symbol_edit_return);
+        st.history.restore_symbol_edit_return(symbol_edit_return);
         if !Arc::ptr_eq(&undone, &st.doc) {
             st.note_history_restore(undone.peek_next_id());
         }
